@@ -1,6 +1,12 @@
-numpy>=1.24
+# 核心（解包 + 模型 + 动画）
 UnityPy==1.25.4
+numpy>=1.24
 zstandard>=0.21
 lz4>=4.3
-texture2ddecoder>=1.0.6
+
+# 贴图（worker_tex / bind_tex 内嵌 PNG、算 alpha 覆盖率）
 Pillow>=10.0
+texture2ddecoder>=1.0.6
+
+# 可选：仅 _probe/ 里的统计分析脚本用得到
+# matplotlib>=3.5

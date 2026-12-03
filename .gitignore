@@ -8,6 +8,7 @@ dist/
 venv/
 
 # 运行产物
+data/
 export_*/
 rebuild/
 anims/
@@ -18,6 +19,11 @@ TEX/
 *.bin
 *.png
 !ooz.dll
+
+# 本机缓存与手工别名（每人不同，不入库）
+*.pkl
+alias.json
+bind_report*.json
 
 # 调试
 *.log

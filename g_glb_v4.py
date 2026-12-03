@@ -89,7 +89,59 @@ class Lo32Registry(dict):
 
 # ---------------------------------------------------------------- 装配 -------
 
-def collect_parts(sf_objs, verbose=True):
+def build_place_maps(sf_objs, scene):
+    """全局「网格 → GameObject → Transform」映射。
+
+    渲染器（MeshRenderer 23 / SkinnedMeshRenderer 137）的 typetree 在部分包里读不了
+    （西施：Expected 204 read 144），而 m_Mesh 的字节偏移随类与版本变化
+    （实测 23 在 +20，137 在 +192/+228）。所以不猜偏移：
+      · m_GameObject 恒为第一个字段，pathID 在 +4；
+      · 网格 pathID 用「原始字节里扫已知 mesh 集合」命中。
+    网格本体常独占一个 SerializedFile（西施 SF_087 里 GO=0，渲染器在 SF_055），
+    所以必须全包范围收集。
+    """
+    mesh_pids = set()
+    for sf in sf_objs:
+        for pid, o in sf.objects.items():
+            if o.class_id == 43:
+                mesh_pids.add(pid)
+    mesh2go = {}
+    for sf in sf_objs:
+        for pid, o in sf.objects.items():
+            if o.class_id not in (23, 137):
+                continue
+            try:
+                b = o.get_raw_data()
+            except Exception:
+                continue
+            if len(b) < 12:
+                continue
+            go = struct.unpack_from('<q', b, 4)[0]
+            if not go:
+                continue
+            for off in range(12, len(b) - 7, 4):
+                v = struct.unpack_from('<q', b, off)[0]
+                if v in mesh_pids:
+                    mesh2go.setdefault(v, go)
+    go2tr = {}
+    for tr, gid in scene.tr_go.items():
+        if gid:
+            go2tr.setdefault(gid, tr)
+    return mesh2go, go2tr
+
+
+def static_world_matrix(mesh_pid, mesh2go, go2tr, scene):
+    """返回静态件的世界矩阵（g_glb 行主序 16 列表），拿不到返回 None。"""
+    go = mesh2go.get(mesh_pid)
+    if not go:
+        return None
+    tr = go2tr.get(go)
+    if not tr or tr not in scene.tr_pos:
+        return None
+    return scene.world_of_chain(tr)
+
+
+def collect_parts(sf_objs, verbose=True, scene=None):
     """返回 (skinned_parts, static_parts)。
     skinned: {name, data, bone_pids(lo32), mesh_key}
     static : {name, data}  —— 无 SMR 引用的 mesh（场景/特效），原样导出
@@ -136,6 +188,11 @@ def collect_parts(sf_objs, verbose=True):
             used.add((id(msf), mpid))
 
     static = []
+    if scene is None:
+        _main = max(sf_objs, key=lambda s: sum(1 for o in s.objects.values()
+                                               if o.class_id == 4))
+        scene = MergedScene(_main, sf_objs)
+    _m2g, _g2t = build_place_maps(sf_objs, scene)
     for sf in sf_objs:
         for pid, o in sf.objects.items():
             if o.class_id != 43:
@@ -146,7 +203,13 @@ def collect_parts(sf_objs, verbose=True):
                 md = mesh_data(sf, vtuple(sf), o.parse_as_object())
             except Exception:
                 continue
-            static.append({'name': md['name'], 'data': md})
+            ent = {'name': md['name'], 'data': md}
+            # 静态件没有 SMR，摆位只能从 MeshRenderer → GameObject → Transform 链拿。
+            # 不拿的话全部堆在原点（西施四个部件揉成一个球就是这条）。
+            wm = static_world_matrix(pid, _m2g, _g2t, scene)
+            if wm is not None:
+                ent['matrix'] = wm
+            static.append(ent)
 
     if verbose:
         print('  装配：SMR 蒙皮部件 %d，静态网格 %d，合计 %d'

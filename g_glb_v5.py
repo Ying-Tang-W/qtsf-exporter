@@ -167,7 +167,7 @@ def _qmat(q):
 
 def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
                   keep_all_bones=False, only_human=True, verbose=True, rig_root=None,
-                  rest_rig=None):
+                  rest_rig=None, static_prefix=None):
     B = GlbBuilder()
     nodes, meshes, root_nodes = [], [], []
     M4 = np.eye(4); M4[0, 0] = -1.0
@@ -191,7 +191,42 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
                       % (len(extra), [x.get('name') for x in extra][:6]))
         else:
             skinned, hero_keys = split_human(skinned, bones_all, verbose=verbose)
-        static = []
+        # 西施这类「展示模型」的人物本体不是 SMR，而是静态网格（Face/Hair/Sleeve/Skirt），
+        # 一刀切成 [] 会把人物直接切没。给个前缀白名单：命中就按静态件带出去。
+        if not static_prefix and not skinned and static:
+            # 没有蒙皮件时自动推前缀：场景根名形如 52308_XiShi_Show1 → 取 52308_XiShi
+            import re as _re
+            for rn in (scene.name_of_tr(r) for r in scene.root_trs()):
+                mm = _re.match(r'^(\d{3,6}_[A-Za-z]+)', rn or '')
+                if mm:
+                    static_prefix = mm.group(1)
+                    if verbose:
+                        print('  无蒙皮件，按场景根自动推静态件前缀: %s' % static_prefix)
+                    break
+            if not static_prefix:
+                # 纯资源包（3200054003：场景 transforms=0）连根名都没有，
+                # 就从静态件名里取出现最多的 <英雄号_拼音> 前缀。
+                cnt = collections.Counter()
+                for p in static:
+                    mm = _re.match(r'^(\d{3,6}_[A-Za-z]+)', p['name'] or '')
+                    if mm:
+                        cnt[mm.group(1)] += 1
+                if cnt:
+                    static_prefix = cnt.most_common(1)[0][0]
+                    if verbose:
+                        print('  场景无根节点，按静态件名推前缀: %s（%d 个件）'
+                              % (static_prefix, cnt[static_prefix]))
+        if static_prefix:
+            static = [p for p in static if static_prefix.lower() in (p['name'] or '').lower()]
+            if verbose:
+                print('  静态件白名单 "%s" 命中 %d 个: %s'
+                      % (static_prefix, len(static), [p['name'] for p in static][:8]))
+        elif not skinned:
+            # 实在推不出前缀，宁可全给也不要输出 0 字节
+            if verbose:
+                print('  推不出前缀，静态件全量导出 %d 个' % len(static))
+        else:
+            static = []
 
     key2tr = {lo32(t): t for t in scene.tr_pos}
     hindex = hash_index(scene)
@@ -414,10 +449,14 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
             for ni, nm in names:
                 if kw in (nm or '').lower():
                     return ni
-        return joints[0]
+        return joints[0] if joints else -1
 
-    skins = [{'joints': joints, 'skeleton': _pick_skeleton(),
-              'inverseBindMatrices': a_ibm}]
+    # 展示型模型（西施 3200052308、3200050205 这类）没有 SMR，joints 会是空的。
+    # 旧代码直接 joints[0] → IndexError，整个包输出 0 字节。
+    skins = []
+    if joints:
+        skins = [{'joints': joints, 'skeleton': _pick_skeleton(),
+                  'inverseBindMatrices': a_ibm}]
 
     def add_mesh(p, skinned_part=None):
         md = p['data']
@@ -540,8 +579,14 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
             return
         meshes.append({'name': p['name'] or 'mesh', 'primitives': prims})
         mi = len(nodes)
+        # 静态件带自己的世界矩阵（顶点已做 X 镜像，节点矩阵要 M·Wᵀ·M 共轭）
+        nmat = identity4()
+        if jnt is None and p.get('matrix') is not None:
+            m = p['matrix']
+            nmat = [(-v if (i == 0) != (j == 0) else v)
+                    for i in range(4) for j, v in enumerate(m[i * 4:i * 4 + 4])]
         nd = {'name': (p['name'] or 'mesh') + '_mesh', 'mesh': len(meshes) - 1,
-              'matrix': to_gltf_mat(identity4())}
+              'matrix': to_gltf_mat(nmat)}
         if jnt is not None:
             nd['skin'] = 0
         nodes.append(nd)
@@ -597,6 +642,13 @@ def build_animations_v5(scene, hindex, key2node, key2tr, nodes, clips, B, verbos
     """曲线 = 绝对局部 TRS（t=0 == 场景 TRS），直接写到同名骨节点上。"""
     stat = collections.Counter()
     animations = []
+    # 有父节点的索引集合：骨架根 = 没有父的那几个。根的平移曲线是整段「飞入/走位」
+    # 位移（实测 Come 里 Bip_001 跨度 64.8 单位），套进单角色资产会让模型飞出画面，
+    # 因此只保留旋转，根平移一律丢弃 → 得到原地动画。
+    has_parent = set()
+    for nd in nodes:
+        for c in nd.get('children', []):
+            has_parent.add(c)
     for clip in clips:
         chans, sams = [], []
         used = set()
@@ -618,7 +670,23 @@ def build_animations_v5(scene, hindex, key2node, key2tr, nodes, clips, B, verbos
                 continue
             path = {1: 'translation', 2: 'rotation', 3: 'scale'}[trk['attr']]
             if path == 'translation':
+                if ni not in has_parent:
+                    stat['root_trans_dropped'] += 1
+                    continue
                 vals = np.stack([-vals[:, 0], vals[:, 1], vals[:, 2]], 1)
+                # 跨度远超角色尺寸的平移曲线 = 整段走位/飞入（Come 里 Bip_001 达 64.8），
+                # 塞进单角色资产会让模型飞出画面；丢弃后保留纯旋转表演。
+                span = float(np.abs(vals.max(0) - vals.min(0)).max()) if len(vals) else 0.0
+                if span > 4.0:
+                    stat['big_trans_dropped'] += 1
+                    continue
+                # 锚定到该节点的静止位：HOK 片段里 Camera_Root / Bip_001 / 披风根等
+                # 节点在「展示场景」中的摆位与本工程合并场景的静止位不同，原样套用
+                # 会把整个角色平移飞走（实测偏移 6~8 单位）。减掉恒定偏移后 t=0 恰好
+                # 回到静止位，相对位移仍然保留。
+                rest = nodes[ni].get('translation')
+                if rest is not None and len(vals):
+                    vals = vals - (vals[0] - np.asarray(rest, dtype=np.float64))
             elif path == 'rotation':
                 vals = np.stack([vals[:, 0], -vals[:, 1], -vals[:, 2], vals[:, 3]], 1)
                 n = np.linalg.norm(vals, axis=1, keepdims=True)

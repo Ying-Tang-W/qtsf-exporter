@@ -29,12 +29,16 @@ import t_sf
 
 
 def load_scene(rb):
+    """递归收 SF_*.bin —— unpack_one 会把输出再套一层 <pkg>/rebuild/<pkg>/，
+    只扫顶层会得到 0 个 SF（批量里 4 个包就这么整包丢失过）。"""
+    import glob as _glob
     sfs = []
-    for f in sorted(os.listdir(rb)):
-        if not f.endswith('.bin') or not f.startswith('SF_'):
-            continue   # RS_* 是裸数据块，不是 SerializedFile
+    cand = sorted(_glob.glob(os.path.join(rb, '**', 'SF_*.bin'), recursive=True))
+    if not cand:                       # 兼容 rb 直接就是 SF 目录
+        cand = sorted(_glob.glob(os.path.join(rb, 'SF_*.bin')))
+    for f in cand:
         try:
-            sfs.append(t_sf.load(os.path.join(rb, f)))
+            sfs.append(t_sf.load(f))
         except Exception:
             pass
     if not sfs:
@@ -83,20 +87,52 @@ def main():
     ap.add_argument('--all-parts', action='store_true')
     ap.add_argument('--rig', default=None, help='指定骨架根名（如 19907_Li_Show1），跳过自动选择')
     ap.add_argument('--rest-rig', default=None, help='用该骨架的静止姿势覆盖（修复预览骨架 rest 错误）')
+    ap.add_argument('--parts', default=None,
+                    help='只看名字含该子串的部件（西施用 --parts 52308_XiShi_，'
+                         '否则背景 BJ_* 会混进人物）')
+    ap.add_argument('--static-prefix', default=None,
+                    help='人物本体是静态网格时（西施 Face/Hair/Sleeve/Skirt），'
+                         '用该子串把静态件也带进 GLB')
     a = ap.parse_args()
 
     t0 = time.time()
     scene, sfs = load_scene(a.pack)
-    skinned, static = collect_parts(sfs, scene)
+    # 纯资源包：包里一个 Transform 都没有（3200054003 金蝉 / 3200055000 空空这类）。
+    # 没有 Transform 就没有摆位，各件顶点在各自局部空间，强行导出是一堆相隔几百单位的碎片。
+    # 与其产出废件，不如明确拒绝。
+    if not scene.tr_pos:
+        print('本包无场景 Transform（纯资源包），没有摆位信息，无法装配 → 跳过')
+        print('SKIP_NO_TRANSFORM')
+        return
+    skinned, static = collect_parts(sfs, scene=scene)
+    # 包里有 SkinnedMeshRenderer 但一个都读不出来 → 这些包的 SMR 布局和 TPK 模板对不上
+    # （3200015501 艾琳：class137 有 160 个，read 全部 byte_size 越界）。
+    # 此时只剩静态件，骨架归属会误判成某根骨头，导出一个 0.03MB 的残件，
+    # 比直接失败更难查——所以在这里拦住。
+    n_smr = 0
+    for _sf in sfs:
+        for _p, _o in _sf.objects.items():
+            if _o.class_id == 137:
+                n_smr += 1
+    if n_smr > 0 and not skinned:
+        print('包内 %d 个 SkinnedMeshRenderer 全部读取失败（SMR 布局不匹配），无法装配 → 跳过' % n_smr)
+        print('SKIP_SMR_UNREADABLE')
+        return
+    if a.parts:
+        import re as _re
+        pat = a.parts.lower()
+        n0 = len(skinned)
+        skinned = [p for p in skinned if pat in (p['name'] or '').lower()]
+        print('部件名过滤 "%s": 蒙皮 %d -> %d' % (a.parts, n0, len(skinned)))
     printable = '场景 transforms=%d，部件 %d（蒙皮 %d）' % (len(scene.tr_pos), len(skinned) + len(static), len(skinned))
     print(printable)
 
     clips, bad = scan_clips(a.anims, a.filter, a.skip_scene)
     print('原生片段：可用 %d，不可用 %d' % (len(clips), len(bad)))
 
-    gltf = export_glb_v5(scene, skinned, [], a.out, anim_clips=clips,
+    gltf = export_glb_v5(scene, skinned, static, a.out, anim_clips=clips,
                          only_human=not a.all_parts, rig_root=a.rig,
-                         rest_rig=a.rest_rig)
+                         rest_rig=a.rest_rig, static_prefix=a.static_prefix)
     # 以实际写进 GLB 的动画为准（解析成功但一条通道都落不上的片段要如实标成失败）
     written = {x['name'] for x in (gltf.get('animations') or [])}
 

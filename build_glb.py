@@ -85,7 +85,7 @@ def main():
     scene, sfs = load_scene(args.pack)
     print('场景: transforms=%d, sf=%d (%.1fs)' % (len(scene.tr_pos), len(sfs), time.time() - t0))
 
-    skinned, static = collect_parts(sfs, scene)
+    skinned, static = collect_parts(sfs, scene=scene)
     print('部件: 蒙皮 %d, 静态 %d' % (len(skinned), len(static)))
 
     clips = []

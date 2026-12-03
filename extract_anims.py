@@ -32,11 +32,13 @@ def main():
 
     index = []
     nsf = 0
-    for fn in sorted(os.listdir(rd)):
-        if not fn.endswith('.bin') or not fn.startswith('SF_'):
-            continue   # RS_* 是裸数据块，不是 SerializedFile
+    import glob as _glob
+    _files = sorted(_glob.glob(os.path.join(rd, '**', 'SF_*.bin'), recursive=True)) \
+        or sorted(_glob.glob(os.path.join(rd, 'SF_*.bin')))
+    for _fp in _files:
+        fn = os.path.basename(_fp)
         try:
-            sf = t_sf.load(os.path.join(rd, fn))
+            sf = t_sf.load(_fp)
         except Exception:
             continue
         nsf += 1

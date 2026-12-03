@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>公孙离 · 离恨烟 — GLB 查看器</title>
+<style>
+  html, body { margin:0; height:100%; overflow:hidden;
+    background:radial-gradient(circle at 50% 35%, #2a3346 0%, #13161d 70%); }
+  canvas { display:block; }
+  #hud { position:fixed; left:16px; top:14px; color:#dfe6f2; font:13px/1.7 -apple-system,"Segoe UI",sans-serif;
+    background:rgba(16,20,28,.62); border:1px solid rgba(255,255,255,.10);
+    border-radius:10px; padding:10px 14px; backdrop-filter:blur(8px); max-width:290px; }
+  #hud b { color:#fff; font-size:14px; letter-spacing:.3px; }
+  #hud .dim { color:#8f9bb0; font-size:12px; }
+  #anims { margin-top:8px; display:flex; flex-wrap:wrap; gap:6px; }
+  #anims button { font:12px/1 inherit; color:#cfe0ff; background:rgba(90,130,220,.18);
+    border:1px solid rgba(120,160,255,.35); border-radius:999px; padding:6px 11px; cursor:pointer; }
+  #anims button:hover { background:rgba(90,130,220,.34); }
+  #anims button.on { background:#4f7bd8; border-color:#7da4ff; color:#fff; }
+  #bar { position:fixed; left:0; right:0; bottom:0; height:38px; display:flex; align-items:center;
+    gap:12px; padding:0 16px; color:#aab6cc; font:12px/1 -apple-system,"Segoe UI",sans-serif;
+    background:linear-gradient(transparent, rgba(10,12,18,.75)); }
+  #bar span.k { color:#7f8ba1; }
+  #load { position:fixed; inset:0; display:flex; align-items:center; justify-content:center;
+    color:#9fb0cc; font:14px -apple-system,"Segoe UI",sans-serif; }
+</style>
+</head>
+<body>
+<div id="load">正在加载 GLB…</div>
+<div id="hud">
+  <b>公孙离 · 离恨烟</b><br>
+  <span class="dim">3200019907 · V5W</span>
+  <div id="anims"></div>
+</div>
+<div id="bar">
+  <span><span class="k">拖动</span> 旋转</span>
+  <span><span class="k">滚轮</span> 缩放</span>
+  <span><span class="k">右键拖动</span> 平移</span>
+  <span id="stat"></span>
+</div>
+
+<script type="importmap">
+{ "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+} }
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const renderer = new THREE.WebGLRenderer({ antialias:true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(38, innerWidth/innerHeight, 0.01, 2000);
+
+// 三点光 + 半球环境，避免暗部死黑
+scene.add(new THREE.HemisphereLight(0xcfd9ff, 0x2b2418, 1.5));
+const key = new THREE.DirectionalLight(0xfff2e0, 2.4); key.position.set(2.4, 3.4, 2.6); scene.add(key);
+const fill = new THREE.DirectionalLight(0xa8c4ff, 0.85); fill.position.set(-3, 1.6, -1.4); scene.add(fill);
+const rim  = new THREE.DirectionalLight(0xffd9b0, 1.1); rim.position.set(0.4, 1.2, -3.2); scene.add(rim);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.075;
+controls.autoRotate = true;
+controls.autoRotateSpeed = 0.7;
+controls.addEventListener('start', () => { controls.autoRotate = false; });
+
+let mixer = null, actions = [], current = -1, clock = new THREE.Clock();
+
+function frameObject(obj, box) {
+  const size = box.getSize(new THREE.Vector3()).length();
+  const ctr  = box.getCenter(new THREE.Vector3());
+  const fov  = camera.fov * Math.PI / 180;
+  const dist = (size / 2) / Math.tan(fov / 2) * 1.15;
+
+  controls.target.copy(ctr);
+  camera.position.copy(ctr).add(new THREE.Vector3(
+    Math.sin(0.55) * dist, Math.sin(0.16) * dist + size * 0.10, Math.cos(0.55) * dist));
+  camera.near = Math.max(size / 2000, 0.005);
+  camera.far  = Math.max(size * 30, 100);
+  camera.updateProjectionMatrix();
+  controls.update();
+
+  const g = new THREE.Mesh(new THREE.CircleGeometry(dist * 2.2, 64),
+    new THREE.MeshBasicMaterial({ color:0x000000, transparent:true, opacity:0.16, depthWrite:false }));
+  g.rotation.x = -Math.PI / 2;
+  g.position.set(ctr.x, box.min.y - size * 0.012, ctr.z);
+  scene.add(g);
+  return size;
+}
+
+new GLTFLoader().load('V5W_3200019907.glb', (gltf) => {
+  document.getElementById('load').remove();
+  const root = gltf.scene;
+  scene.add(root);
+
+  let box = new THREE.Box3().setFromObject(root);
+  const size = frameObject(root, box);
+
+  let meshes = 0, tris = 0;
+  root.traverse(o => {
+    if (o.isMesh || o.isSkinnedMesh) {
+      meshes++;
+      const g = o.geometry;
+      if (g && g.index) tris += g.index.count / 3;
+      else if (g && g.attributes.position) tris += g.attributes.position.count / 3;
+      if (o.material) o.material.side = THREE.DoubleSide;
+    }
+  });
+  document.getElementById('stat').textContent =
+    `网格 ${meshes} · 三角面 ${(tris/1000).toFixed(1)}k · 尺寸 ${size.toFixed(2)}`;
+
+  // 动画
+  const clips = gltf.animations || [];
+  const holder = document.getElementById('anims');
+  if (clips.length) {
+    mixer = new THREE.AnimationMixer(root);
+    actions = clips.map(c => mixer.clipAction(c));
+    const label = ['静止', ...clips.map(c => c.name)];
+    label.forEach((nm, i) => {
+      const b = document.createElement('button');
+      b.textContent = nm;
+      b.onclick = () => select(i - 1);
+      if (i === 0) b.classList.add('on');
+      holder.appendChild(b);
+    });
+    select(-1);
+  } else {
+    holder.innerHTML = '<span class="dim">此包无可用动画</span>';
+  }
+
+  function select(idx) {
+    if (idx === current) return;
+    current = idx;
+    actions.forEach(a => a.stop());
+    [...holder.children].forEach((b, i) => b.classList.toggle('on', i === idx + 1));
+    if (idx >= 0) {
+      actions[idx].reset();
+      actions[idx].setLoop(THREE.LoopRepeat, Infinity);
+      actions[idx].play();
+    }
+  }
+  window.__sel = select;
+
+}, undefined, (e) => {
+  document.getElementById('load').textContent = '加载失败：' + (e && e.message ? e.message : e);
+});
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+renderer.setAnimationLoop(() => {
+  const dt = clock.getDelta();
+  if (mixer) mixer.update(dt);
+  controls.update();
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>

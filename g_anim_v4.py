@@ -33,7 +33,53 @@ from g_glb_v4 import collect_parts, lo32
 
 def parse_clip(raw):
     """解析 AnimationClip，返回 {name, rate, tracks:[{path,attr,typeID,times,values}]}
+
+    先走 hok_anim（支持 HOK 私有 legacy 段 + dense u16 位打包，这是 Come/Idleshow
+    这类主体动画的唯一通路）；失败再退回标准 Unity muscle 布局的 anim_full。
+
     values 是重组的 TRS：pos→(N,3), rot→(N,4) quat, scale→(N,3)。"""
+    try:
+        return _parse_clip_hok(raw)
+    except Exception:
+        pass
+    return _parse_clip_std(raw)
+
+
+def _parse_clip_hok(raw):
+    """hok_anim 结果 → 本模块的 track 结构（path 统一成 CRC32）。"""
+    import hok_anim
+    r = hok_anim.parse_auto(raw)
+    if not r['tracks']:
+        raise ValueError('hok: 无轨道')
+    tracks = []
+    for t in r['tracks']:
+        attr = t['attr']
+        if attr not in (1, 2, 3):
+            continue    # euler(4)/自定义属性，glTF 无对应通道
+        vals = np.asarray(t['values'], dtype=np.float32)
+        if vals.ndim == 1:
+            vals = vals.reshape(-1, 1)
+        want = 4 if attr == 2 else 3
+        if vals.shape[1] != want:
+            continue
+        if t.get('path_hash') is not None:
+            h = int(t['path_hash'])
+        elif t.get('path'):
+            h = zlib.crc32(t['path'].encode('utf-8')) & 0xFFFFFFFF
+        else:
+            continue
+        if attr == 2:
+            nrm = np.linalg.norm(vals, axis=1, keepdims=True)
+            nrm[nrm < 1e-8] = 1.0
+            vals = vals / nrm
+        tracks.append({'path': h, 'attr': attr, 'typeID': 4,
+                       'times': list(t['times']), 'values': vals})
+    if not tracks:
+        raise ValueError('hok: 轨道维度不合法')
+    return {'name': r['name'], 'rate': r.get('sample_rate') or 30, 'tracks': tracks}
+
+
+def _parse_clip_std(raw):
     # 复用 anim_full 的成熟解析（闭合到 EOF）。同目录模块，无需外部路径。
     import anim_full
     info = anim_full.parse_full(raw)
@@ -75,6 +121,10 @@ def parse_clip(raw):
         if times is None:
             continue
         # 按 times 对齐每条分量（常量补全程，streamed 缺失补最近值）
+        # 压缩型片段常有「binding 存在但分量曲线缺失」（cv is None）：
+        # 这类 binding 无法重组 TRS，整条跳过，不能让 `t in None` 把整个片段炸掉。
+        if any(cv is None for cv in comp_vals):
+            continue
         mat = np.zeros((len(times), len(ids)), dtype=np.float32)
         for j, cv in enumerate(comp_vals):
             if isinstance(cv, (int, float)):

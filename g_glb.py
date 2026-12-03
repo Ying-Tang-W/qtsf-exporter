@@ -237,12 +237,41 @@ def decode_smr(raw, mesh_registry=None, expect_bones=None):
 
 # ---------------------------------------------------------------- 网格 -------
 
+def _decode_indices(m):
+    """自己解索引：UnityPy 的 MeshHandler 在部分版本上不填 m_IndexBuffer
+    （西施 52308_XiShi_Face_High 这类：m_IndexBuffer 有 43668 字节，handler 却给空），
+    结果是 indexCount 明明 21834 却判成 0 三角面 → 整个部件 0 顶点被丢掉。
+    这里按 m_IndexFormat（0=UInt16, 1=UInt32）直接读字节，与副网格 firstByte 对齐。
+    """
+    raw = getattr(m, 'm_IndexBuffer', None)
+    if not raw:
+        return None, None
+    fmt = getattr(m, 'm_IndexFormat', 0) or 0
+    u16 = (fmt == 0)
+    bpi = 2 if u16 else 4
+    n = len(raw) // bpi
+    idx = np.frombuffer(bytes(raw[:n * bpi]),
+                        dtype='<u2' if u16 else '<u4').astype(np.uint32).tolist()
+    subs = [(sm.firstByte // bpi, sm.indexCount) for sm in (m.m_SubMeshes or [])]
+    bv = [int(getattr(sm, 'baseVertex', 0) or 0) for sm in (m.m_SubMeshes or [])]
+    if any(bv):
+        print('  ! 副网格带 baseVertex，已按 0 处理: %s' % bv[:6])
+    return idx, subs
+
+
 def mesh_data(sf, ver, m):
     h = MeshHandler(m, version=ver, endianess=sf.header.endian)
     h.process()
     idx = list(h.m_IndexBuffer or [])
-    subs = [(sm.firstByte // (2 if h.m_Use16BitIndices else 4), sm.indexCount)
-            for sm in (m.m_SubMeshes or [])]
+    if idx:
+        subs = [(sm.firstByte // (2 if h.m_Use16BitIndices else 4), sm.indexCount)
+                for sm in (m.m_SubMeshes or [])]
+    else:
+        idx2, subs2 = _decode_indices(m)
+        if idx2:
+            idx, subs = idx2, subs2
+        else:
+            subs = [(sm.firstByte // 2, sm.indexCount) for sm in (m.m_SubMeshes or [])]
     bp = [matrix4x4_to_list(b) for b in (m.m_BindPose or [])]
 
     # ---- 真实蒙皮权重 ----
