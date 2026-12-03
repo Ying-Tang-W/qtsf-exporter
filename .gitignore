@@ -1,0 +1,25 @@
+__pycache__/
+*.pyc
+*.pyo
+build/
+dist/
+*.egg-info/
+.venv/
+venv/
+
+# 运行产物
+export_*/
+rebuild/
+anims/
+OBJ/
+TEX/
+*.glb
+*.gltf
+*.bin
+*.png
+!ooz.dll
+
+# 调试
+*.log
+.DS_Store
+Thumbs.db
