@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """render_glb.py —— 把一个 GLB 拉进 Blender 渲三视角，用于肉眼验收材质。
 
-blender -b -P render_glb.py -- <in.glb> <out前缀> [帧号|-1] [尺寸]
+blender -b -P render_glb.py -- <in.glb> <out前缀> [帧号|-1] [尺寸] [动画名]
   -1 表示按静止姿势渲染；给帧号则先跳到该帧再渲（验动画用）。
+  动画名可不填；填了就把该 action 挂到骨架上（glTF 导入默认只挂最后一段）。
 """
 import bpy, os, sys, math
 from mathutils import Vector
@@ -11,6 +12,7 @@ argv = sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else []
 GLB, OUT = argv[0], argv[1]
 FRAME = int(argv[2]) if len(argv) > 2 else -1
 SIZE = int(argv[3]) if len(argv) > 3 else 640
+ANIM = argv[4] if len(argv) > 4 else ''
 
 
 def p(*a):
@@ -51,7 +53,21 @@ for name, rot, energy in (('K', (math.radians(58), 0, math.radians(28)), 4.0),
     ob.data.energy = energy
     ob.rotation_euler = rot
 
-# 动画：跳到目标帧（先让 action 生效）
+# 动画：先切到指定 action（glTF 导入默认只挂最后一段），再跳帧
+if ANIM:
+    arm = next((o for o in bpy.data.objects if o.animation_data), None)
+    act = bpy.data.actions.get(ANIM)
+    if arm and act:
+        ad = arm.animation_data
+        ad.action = act
+        try:                       # Blender 5.x 分层 action 需要显式指定 slot
+            ad.action_slot = act.slots[0]
+        except Exception:
+            pass
+        p('anim ->', ANIM, 'frames %.0f..%.0f' % tuple(act.frame_range))
+    else:
+        p('WARN 找不到动画', ANIM)
+
 if FRAME >= 0:
     scene.frame_set(FRAME)
     bpy.context.view_layer.update()
@@ -62,6 +78,10 @@ mx = Vector((-1e9, -1e9, -1e9))
 n = 0
 for o in bpy.data.objects:
     if o.type != 'MESH':
+        continue
+    # glTF 导入器会顺手建一个 glTF_not_exported 集合，里面是骨骼显示用的球体；
+    # 把它算进包围盒会让角色永远只占画面一角。
+    if any(c.name == 'glTF_not_exported' for c in o.users_collection):
         continue
     for c in o.evaluated_get(dg).bound_box:
         w = o.matrix_world @ Vector(c)

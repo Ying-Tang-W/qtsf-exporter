@@ -93,6 +93,10 @@ def main():
     ap.add_argument('--static-prefix', default=None,
                     help='人物本体是静态网格时（西施 Face/Hair/Sleeve/Skirt），'
                          '用该子串把静态件也带进 GLB')
+    ap.add_argument('--root-motion', default='anchor',
+                    choices=['anchor', 'drop', 'raw'],
+                    help='平移通道处理：anchor=对齐到静止位但保留走位（默认）；'
+                         'drop=丢掉根平移得到原地动画（要 in-place 的引擎用）；raw=原样写入')
     a = ap.parse_args()
 
     t0 = time.time()
@@ -132,7 +136,8 @@ def main():
 
     gltf = export_glb_v5(scene, skinned, static, a.out, anim_clips=clips,
                          only_human=not a.all_parts, rig_root=a.rig,
-                         rest_rig=a.rest_rig, static_prefix=a.static_prefix)
+                         rest_rig=a.rest_rig, static_prefix=a.static_prefix,
+                         root_motion=a.root_motion)
     # 以实际写进 GLB 的动画为准（解析成功但一条通道都落不上的片段要如实标成失败）
     written = {x['name'] for x in (gltf.get('animations') or [])}
 

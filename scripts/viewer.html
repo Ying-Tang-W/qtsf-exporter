@@ -17,6 +17,8 @@
     border:1px solid rgba(120,160,255,.35); border-radius:999px; padding:6px 11px; cursor:pointer; }
   #anims button:hover { background:rgba(90,130,220,.34); }
   #anims button.on { background:#4f7bd8; border-color:#7da4ff; color:#fff; }
+  #hud label { display:inline-flex; align-items:center; gap:5px; margin-top:8px;
+    color:#9fb0cc; font-size:12px; cursor:pointer; user-select:none; }
   #bar { position:fixed; left:0; right:0; bottom:0; height:38px; display:flex; align-items:center;
     gap:12px; padding:0 16px; color:#aab6cc; font:12px/1 -apple-system,"Segoe UI",sans-serif;
     background:linear-gradient(transparent, rgba(10,12,18,.75)); }
@@ -31,6 +33,7 @@
   <b>公孙离 · 离恨烟</b><br>
   <span class="dim">3200019907 · V5W</span>
   <div id="anims"></div>
+  <label><input type="checkbox" id="follow" checked> 相机跟随（有根位移的动画）</label>
 </div>
 <div id="bar">
   <span><span class="k">拖动</span> 旋转</span>
@@ -76,6 +79,7 @@ controls.autoRotateSpeed = 0.7;
 controls.addEventListener('start', () => { controls.autoRotate = false; });
 
 let mixer = null, actions = [], current = -1, clock = new THREE.Clock();
+let ground = null, followObj = null, followOn = true, lastFollow = null, sceneSize = 1;
 
 function frameObject(obj, box) {
   const size = box.getSize(new THREE.Vector3()).length();
@@ -96,6 +100,7 @@ function frameObject(obj, box) {
   g.rotation.x = -Math.PI / 2;
   g.position.set(ctr.x, box.min.y - size * 0.012, ctr.z);
   scene.add(g);
+  ground = g;
   return size;
 }
 
@@ -106,6 +111,14 @@ new GLTFLoader().load('V5W_3200019907.glb', (gltf) => {
 
   let box = new THREE.Box3().setFromObject(root);
   const size = frameObject(root, box);
+  sceneSize = size;
+  // 有根位移的资产会带一个 CharacterRoot 载体；相机跟着它走，人不会跑出画面
+  followObj = root.getObjectByName('CharacterRoot') || null;
+  if (followObj) {
+    lastFollow = followObj.getWorldPosition(new THREE.Vector3());
+  } else {
+    document.getElementById('follow').parentElement.style.display = 'none';
+  }
 
   let meshes = 0, tris = 0;
   root.traverse(o => {
@@ -165,6 +178,19 @@ addEventListener('resize', () => {
 renderer.setAnimationLoop(() => {
   const dt = clock.getDelta();
   if (mixer) mixer.update(dt);
+
+  // 相机跟随：把「载体位移的增量」同样加给相机与目标点
+  if (followOn && followObj && lastFollow) {
+    const p = followObj.getWorldPosition(new THREE.Vector3());
+    const d = p.clone().sub(lastFollow);
+    if (d.lengthSq() > 0 && d.length() < sceneSize * 1.5) {
+      camera.position.add(d);
+      controls.target.add(d);
+      if (ground) ground.position.add(new THREE.Vector3(d.x, 0, d.z));
+    }
+    lastFollow.copy(p);
+  }
+
   controls.update();
   renderer.render(scene, camera);
 });

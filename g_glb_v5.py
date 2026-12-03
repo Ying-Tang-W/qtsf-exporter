@@ -167,7 +167,7 @@ def _qmat(q):
 
 def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
                   keep_all_bones=False, only_human=True, verbose=True, rig_root=None,
-                  rest_rig=None, static_prefix=None):
+                  rest_rig=None, static_prefix=None, root_motion='anchor'):
     B = GlbBuilder()
     nodes, meshes, root_nodes = [], [], []
     M4 = np.eye(4); M4[0, 0] = -1.0
@@ -597,11 +597,23 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
     for p in static:
         add_mesh(p, None)
 
+    # ---- 根位移载体 ----
+    # 非蒙皮部件（伞、披风、面饰这些静态件）是独立的场景根节点，骨架一动它们不跟。
+    # 所以把「整段走位」从骨头提到所有根节点共同的父节点上：骨架自身回到原地，
+    # 载体节点带整组一起走，世界结果与「骨头直接带位移」完全等价。
+    root_wrapper = None
+    if root_motion == 'anchor' and anim_clips and len(root_nodes) > 1:
+        nodes.append({'name': 'CharacterRoot', 'children': list(root_nodes)})
+        root_wrapper = len(nodes) - 1
+        root_nodes = [root_wrapper]
+
     # ---- 动画 ----
     animations = []
     if anim_clips:
         animations = build_animations_v5(scene, hindex, key2node, key2tr, nodes,
-                                         anim_clips, B, verbose)
+                                         anim_clips, B, verbose,
+                                         root_motion=root_motion,
+                                         root_wrapper=root_wrapper)
 
     gltf = {
         'asset': {'version': '2.0', 'generator': 'qtsf-glb-exporter-v5'},
@@ -638,20 +650,61 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
     return gltf
 
 
-def build_animations_v5(scene, hindex, key2node, key2tr, nodes, clips, B, verbose=True):
-    """曲线 = 绝对局部 TRS（t=0 == 场景 TRS），直接写到同名骨节点上。"""
+def build_animations_v5(scene, hindex, key2node, key2tr, nodes, clips, B, verbose=True,
+                        root_motion='anchor', root_wrapper=None):
+    """曲线 = 绝对局部 TRS（t=0 == 场景 TRS），直接写到同名骨节点上。
+
+    root_motion 决定平移通道怎么落进单角色资产：
+      anchor（默认）—— 每条平移曲线整体挪一个常量，使其「最接近静止位」的那一帧正好落在
+        静止位上。相对位移原样保留，入场/走位/跳跃都在；常量只吸收「片段作者空间」与
+        「本场景摆位」的差值，且逐曲线独立求、幅度最小，摆动类骨骼不会被顶歪。
+        跨度最大那条（整段走位）会被「提」到 root_wrapper 节点上，骨头本身回静止，
+        这样非蒙皮的伞/披风/面饰会跟着一起走，不会人和伞分家。
+      drop  —— 丢掉根节点平移与跨度 >4 的平移，得到原地动画（给需要 in-place 的引擎用）。
+      raw   —— 原样写入，不做对齐（只用于对照排查）。
+    """
     stat = collections.Counter()
     animations = []
-    # 有父节点的索引集合：骨架根 = 没有父的那几个。根的平移曲线是整段「飞入/走位」
-    # 位移（实测 Come 里 Bip_001 跨度 64.8 单位），套进单角色资产会让模型飞出画面，
-    # 因此只保留旋转，根平移一律丢弃 → 得到原地动画。
+    # 有父节点的索引集合：骨架根 = 没有父的那几个。
     has_parent = set()
     for nd in nodes:
         for c in nd.get('children', []):
             has_parent.add(c)
+    # 父节点表（判「谁在最上层」用）
+    parent_of = {}
+    for i, nd in enumerate(nodes):
+        for c in nd.get('children', []):
+            parent_of[c] = i
     for clip in clips:
         chans, sams = [], []
         used = set()
+        # 挑「走位载体」：平移轨道里层级最靠上、且上方没有别的平移轨道的那一个。
+        # 只按跨度挑会挑错——伞柄骨 Prop2 的摆动跨度（12.75）比骨盆（10.79）还大。
+        carrier, carrier_span = None, -1.0
+        if root_wrapper is not None:
+            cands = {}
+            for trk in clip['tracks']:
+                if trk['attr'] != 1:
+                    continue
+                _k = resolve_hash(trk['path'], hindex, must=key2node)
+                if _k is None or _k not in key2node:
+                    continue
+                _v = np.asarray(trk['values'], dtype=np.float64)
+                if not len(_v):
+                    continue
+                _v = np.stack([-_v[:, 0], _v[:, 1], _v[:, 2]], 1)
+                _sp = float(np.abs(_v.max(0) - _v.min(0)).max())
+                _ni = key2node[_k]
+                cands[_ni] = max(cands.get(_ni, 0.0), _sp)
+            for _ni, _sp in cands.items():
+                p, topmost = parent_of.get(_ni), True
+                while p is not None:
+                    if p in cands:
+                        topmost = False
+                        break
+                    p = parent_of.get(p)
+                if topmost and _sp > carrier_span:
+                    carrier, carrier_span = _ni, _sp
         for trk in clip['tracks']:
             # 动画路径 hash 同样会撞多套同构骨架，用「已保留的骨架节点」当候选集消歧
             k = resolve_hash(trk['path'], hindex, must=key2node)
@@ -660,6 +713,12 @@ def build_animations_v5(scene, hindex, key2node, key2tr, nodes, clips, B, verbos
                 continue
             ni = key2node[k]
             if (ni, trk['attr']) in used:
+                if trk['attr'] == 1 and os.environ.get('HOK_ANIM_DEBUG'):
+                    _v = np.asarray(trk['values'], dtype=np.float64)
+                    print('  [DUP] 撞节点 %-26s path=%-12s span=%8.3f  （已占用，跳过）'
+                          % (str(nodes[ni].get('name'))[:26], trk['path'],
+                             float(np.abs(_v.max(0) - _v.min(0)).max()) if len(_v) else 0.0))
+                stat['track_dup'] += 1
                 continue
             used.add((ni, trk['attr']))
             times = np.asarray(trk['times'], dtype=np.float64)
@@ -669,24 +728,43 @@ def build_animations_v5(scene, hindex, key2node, key2tr, nodes, clips, B, verbos
             if len(times) < 1:
                 continue
             path = {1: 'translation', 2: 'rotation', 3: 'scale'}[trk['attr']]
+            if path == 'translation' and os.environ.get('HOK_ANIM_DEBUG'):
+                _nm = str(nodes[ni].get('name'))[:30]
+                _sp = float(np.abs(vals.max(0) - vals.min(0)).max())
+                print('  [TRK] %-32s root=%-5s rest=%-26s span=%8.3f  first=%-26s last=%s'
+                      % (_nm, ni not in has_parent,
+                         np.round(nodes[ni].get('translation') or [0, 0, 0], 3),
+                         _sp, np.round(vals[0], 3), np.round(vals[-1], 3)))
+            out_ni = ni
             if path == 'translation':
-                if ni not in has_parent:
-                    stat['root_trans_dropped'] += 1
-                    continue
                 vals = np.stack([-vals[:, 0], vals[:, 1], vals[:, 2]], 1)
-                # 跨度远超角色尺寸的平移曲线 = 整段走位/飞入（Come 里 Bip_001 达 64.8），
-                # 塞进单角色资产会让模型飞出画面；丢弃后保留纯旋转表演。
-                span = float(np.abs(vals.max(0) - vals.min(0)).max()) if len(vals) else 0.0
-                if span > 4.0:
-                    stat['big_trans_dropped'] += 1
-                    continue
-                # 锚定到该节点的静止位：HOK 片段里 Camera_Root / Bip_001 / 披风根等
-                # 节点在「展示场景」中的摆位与本工程合并场景的静止位不同，原样套用
-                # 会把整个角色平移飞走（实测偏移 6~8 单位）。减掉恒定偏移后 t=0 恰好
-                # 回到静止位，相对位移仍然保留。
                 rest = nodes[ni].get('translation')
-                if rest is not None and len(vals):
-                    vals = vals - (vals[0] - np.asarray(rest, dtype=np.float64))
+                if root_motion == 'drop':
+                    span = float(np.abs(vals.max(0) - vals.min(0)).max()) if len(vals) else 0.0
+                    if ni not in has_parent:
+                        stat['root_trans_dropped'] += 1
+                        continue
+                    if span > 4.0:
+                        stat['big_trans_dropped'] += 1
+                        continue
+                    if rest is not None and len(vals):
+                        vals = vals - (vals[0] - np.asarray(rest, dtype=np.float64))
+                elif root_motion == 'anchor' and rest is not None and len(vals):
+                    # 对齐到静止位：取「离静止位最近」的那一帧当锚点，只消除常量偏差。
+                    # 这样走位/跳跃/入场都保留，且曲线本身形状一个点都不改。
+                    r = np.asarray(rest, dtype=np.float64)
+                    i0 = int(np.linalg.norm(vals - r, axis=1).argmin())
+                    vals = vals + (r - vals[i0])
+                    if ni == carrier and root_wrapper is not None:
+                        # 整段走位提到公共父节点：骨头本身不发平移通道（回静止），
+                        # 位移改由 CharacterRoot 承担，非蒙皮的伞/披风才会跟着走。
+                        out_ni = root_wrapper
+                        vals = vals - r
+                        stat['root_motion_lifted'] += 1
+                    else:
+                        stat['trans_anchored'] += 1
+                else:
+                    stat['trans_raw'] += 1
             elif path == 'rotation':
                 vals = np.stack([vals[:, 0], -vals[:, 1], -vals[:, 2], vals[:, 3]], 1)
                 n = np.linalg.norm(vals, axis=1, keepdims=True)
@@ -700,7 +778,7 @@ def build_animations_v5(scene, hindex, key2node, key2tr, nodes, clips, B, verbos
             vacc = B.acc(vv, 5126, 'VEC%d' % comp, len(times),
                          [float(x) for x in vals.min(0)], [float(x) for x in vals.max(0)])
             sams.append({'input': tacc, 'output': vacc})
-            chans.append({'sampler': len(sams) - 1, 'target': {'node': ni, 'path': path}})
+            chans.append({'sampler': len(sams) - 1, 'target': {'node': out_ni, 'path': path}})
             stat[path] += 1
         if chans:
             animations.append({'name': clip.get('name') or 'clip',
