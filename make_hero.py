@@ -1,0 +1,161 @@
+# -*- coding: utf-8 -*-
+"""make_hero.py —— 一条命令出「模型 + 骨架 + 能解的原生动画 + 兜底重定向动画」
+
+用法：
+  python make_hero.py --pack <rebuild目录> --out <输出.glb>
+                      [--anims <anims目录>] [--filter Hero] [--skip-scene]
+                      [--donor <带动画的glb>] [--all-parts]
+
+做的事情：
+  1. 用 g_glb_v5 导出模型 + 骨架（真实权重、单 skin、按骨架归属筛人物）
+  2. --anims 里能按「未压缩」解析的片段直接写进 GLB（原生动画）
+  3. --donor 给了的话，把 donor 的动画按骨名重定向补进去（名字带 RT_ 前缀）
+  4. 旁边写一份 <输出名>_manifest.json，明确列出「原生 / 重定向 / 解析失败」三类
+
+这样任何英雄都能一次拿到「可用的动画」，同时透明地告诉你哪些是他本人的、
+哪些是借来的、哪些解不出来。
+"""
+import os, sys, json, argparse, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+from g_glb import MergedScene
+from g_glb_v4 import collect_parts
+from g_glb_v5 import export_glb_v5
+from g_anim_v4 import parse_clip
+import t_sf
+
+
+def load_scene(rb):
+    sfs = []
+    for f in sorted(os.listdir(rb)):
+        if not f.endswith('.bin') or not f.startswith('SF_'):
+            continue   # RS_* 是裸数据块，不是 SerializedFile
+        try:
+            sfs.append(t_sf.load(os.path.join(rb, f)))
+        except Exception:
+            pass
+    if not sfs:
+        raise SystemExit('没有可用 SF: %s' % rb)
+    ssf = max(sfs, key=lambda s: sum(1 for o in s.objects.values() if o.class_id == 4))
+    return MergedScene(ssf, sfs), sfs
+
+
+def scan_clips(anim_dir, name_filter=None, skip_scene=False):
+    """返回 (可解析, 不可解析) 两组片段名"""
+    ok, bad = [], []
+    if not anim_dir:
+        return ok, bad
+    import glob
+    for f in sorted(glob.glob(os.path.join(anim_dir, '*.anim.bin'))):
+        raw = open(f, 'rb').read()
+        try:
+            L = int.from_bytes(raw[:4], 'little')
+            nm = raw[4:4 + L].decode('utf-8', 'replace')
+        except Exception:
+            continue
+        if skip_scene and ('_Scene_' in nm or nm.startswith('Scene')):
+            continue
+        if name_filter and name_filter.lower() not in nm.lower():
+            continue
+        try:
+            c = parse_clip(raw)
+            if not c['tracks']:
+                bad.append((nm, '无轨道'))
+                continue
+            c['file'] = os.path.basename(f)
+            ok.append(c)
+        except Exception as e:
+            bad.append((nm, str(e)[:40]))
+    return ok, bad
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--pack', required=True)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--anims', default=None)
+    ap.add_argument('--filter', default=None)
+    ap.add_argument('--skip-scene', action='store_true')
+    ap.add_argument('--donor', default=None, help='提供兜底动画的 glb')
+    ap.add_argument('--all-parts', action='store_true')
+    ap.add_argument('--rig', default=None, help='指定骨架根名（如 19907_Li_Show1），跳过自动选择')
+    ap.add_argument('--rest-rig', default=None, help='用该骨架的静止姿势覆盖（修复预览骨架 rest 错误）')
+    a = ap.parse_args()
+
+    t0 = time.time()
+    scene, sfs = load_scene(a.pack)
+    skinned, static = collect_parts(sfs, scene)
+    printable = '场景 transforms=%d，部件 %d（蒙皮 %d）' % (len(scene.tr_pos), len(skinned) + len(static), len(skinned))
+    print(printable)
+
+    clips, bad = scan_clips(a.anims, a.filter, a.skip_scene)
+    print('原生片段：可用 %d，不可用 %d' % (len(clips), len(bad)))
+
+    gltf = export_glb_v5(scene, skinned, [], a.out, anim_clips=clips,
+                         only_human=not a.all_parts, rig_root=a.rig,
+                         rest_rig=a.rest_rig)
+    # 以实际写进 GLB 的动画为准（解析成功但一条通道都落不上的片段要如实标成失败）
+    written = {x['name'] for x in (gltf.get('animations') or [])}
+
+    retargeted = []
+    if a.donor and os.path.exists(a.donor):
+        from retarget_anim import read_glb, write_glb, Bin, acc_array
+        sjs, sbin = read_glb(a.donor)
+        djs, dbin = read_glb(a.out)
+        name2node = {}
+        for i, n in enumerate(djs['nodes']):
+            nm = n.get('name')
+            if nm and nm not in name2node:
+                name2node[nm] = i
+        sname = [n.get('name') for n in sjs['nodes']]
+        B = Bin(djs, dbin)
+        for an in sjs.get('animations', []):
+            chans, sams = [], []
+            for ch in an['channels']:
+                if ch['target']['path'] != 'rotation':
+                    continue
+                nm = sname[ch['target']['node']]
+                ni = name2node.get(nm)
+                if ni is None:
+                    continue
+                sm = an['samplers'][ch['sampler']]
+                t = acc_array(sjs, sbin, sm['input'])[:, 0]
+                v = acc_array(sjs, sbin, sm['output'])
+                ti = B.push(__import__('numpy').ascontiguousarray(t, dtype='float32'),
+                            5126, 'SCALAR', len(t), True)
+                vi = B.push(__import__('numpy').ascontiguousarray(v, dtype='float32'),
+                            5126, 'VEC4', len(v))
+                sams.append({'input': ti, 'output': vi})
+                chans.append({'sampler': len(sams) - 1,
+                              'target': {'node': ni, 'path': 'rotation'}})
+            if chans:
+                djs.setdefault('animations', []).append(
+                    {'name': 'RT_' + (an.get('name') or 'clip'),
+                     'samplers': sams, 'channels': chans})
+                retargeted.append((an.get('name'), len(chans)))
+        djs['buffers'][0]['byteLength'] = len(dbin)
+        write_glb(a.out, djs, dbin)
+        print('重定向补入 %d 段' % len(retargeted))
+
+    man = {
+        'pack': os.path.abspath(a.pack),
+        'glb': os.path.abspath(a.out),
+        'scene': printable,
+        'native_animations': [{'name': c['name'], 'tracks': len(c['tracks'])}
+                              for c in clips if c['name'] in written],
+        'parsed_but_no_channel': [c['name'] for c in clips if c['name'] not in written],
+        'retargeted_animations': [{'name': n, 'channels': k} for n, k in retargeted],
+        'failed_clips': [{'name': n, 'reason': r} for n, r in bad],
+        'elapsed_s': round(time.time() - t0, 1),
+    }
+    mp = os.path.splitext(a.out)[0] + '_manifest.json'
+    json.dump(man, open(mp, 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
+    print('manifest → %s' % mp)
+    print('完成 %.1fs' % (time.time() - t0))
+
+
+if __name__ == '__main__':
+    main()
