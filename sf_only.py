@@ -4,13 +4,13 @@
 用于大包快速扫描（例如 555MB 的公共动画包 3200000000）：
   python sf_only.py <含 *.db 的目录> <输出rebuild目录>
 
-产出目录里只有 SF_xxx_<size>.bin，后续可直接给 extract_anims.py / build_glb.py。
+产出目录里只有 SF_xxx_<size>.bin，后续可直接给 extract_anims.py / make_hero.py。
 """
 import os, sys, collections
 
-TOOL = r'D:\Users\Revision-Extra\Desktop\王者模型提取工程\解包工具'
-if TOOL not in sys.path:
-    sys.path.insert(0, TOOL)
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
 
 import runme                      # 顺带把 qtsf_index 所在目录加入 sys.path
 from runme import find_chain_start, walk, decode, is_sf_blob, sf_file_size

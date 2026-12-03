@@ -199,9 +199,7 @@ cd <含 glb 的目录> && python -m http.server 8777 --bind 127.0.0.1
 | `hok_anim.py` | **HOK 私有 AnimationClip 解析**：legacy（路径串 + pathIndices 链）与 dense u16 位打包曲线 |
 | `anim_parser.py` | AnimationClip 布局解析（闭合到 EOF） |
 | `anim_full.py` | 在 `anim_parser` 之上重建 binding ↔ curve 的对应关系 |
-| `decode_dense.py` / `decode_stream.py` / `decode_compressed.py` | dense 曲线位解包、流式绑定、压缩流的独立实现 |
 | `extract_anims.py` | 从 `rebuild` 抽出全部 AnimationClip |
-| `build_glb.py` | 只导模型/动画的 CLI，不做兜底 |
 | `make_hero.py` | 一条命令：模型 + 骨架 + 原生动画 + 重定向兜底 + 清单 |
 | `retarget_anim.py` | 跨骨架动画重定向（按骨名，只搬旋转） |
 | `worker_tex.py` | 驱动 `Hok.Worker.exe` 导出贴图（stdin/stdout 逐行 JSON） |
@@ -210,8 +208,33 @@ cd <含 glb 的目录> && python -m http.server 8777 --bind 127.0.0.1
 | `scripts/paths.py` | 统一路径解析（环境变量优先） |
 | `scripts/batch_hero.py` / `scripts/batch_tex.py` | 批量驱动 |
 | `scripts/viewer.html` | three.js 预览器 |
-| `_probe/` | 探索期诊断脚本，保留备查，不在主链上 |
 | `ooz.dll` | Oodle 解压（Windows x64） |
+
+### 3.1 独立工具（不在主链上，按需单独跑）
+
+这些脚本不参与流水线，但排查问题时很好用，全部可直接 `python <脚本> --help` 或读文件头注释。
+
+| 文件 | 用途 |
+|---|---|
+| `check_glb.py` | 对任意导出的 GLB 做结构自检（骨架、蒙皮、动画通道是否自洽） |
+| `pose_preview.py` | 把 GLB 骨架姿势画成 PNG 线框图，不依赖 Blender |
+| `split_forms.py` | 把「一个 GLB 里并存的多形态外观」拆成每形态一个文件 |
+| `scan_db.py` | 皮肤包体检：一次列出某英雄每个包的网格/动画/贴图数量 |
+| `batch_scan.py` | 批量识别已解包目录「是什么东西」，结果写 CSV |
+| `infer_report.py` | 把 `batch_scan.py` 的统计推断成「包里大概是什么」 |
+| `scansf.py` | 列出 rebuild 目录下每个 SerializedFile 的对象构成 |
+| `list_bank.py` | 列出 Mesh 名单与顶点数（可按名字过滤） |
+| `scan_clips.py` | 统计 rebuild 里哪些 AnimationClip 能按未压缩解析 |
+| `scan_vcount.py` | 全库网格顶点数清单 + 名字命中扫描（可续跑） |
+| `scan_unknown_pipeline.py` | 非标准命名包的批量解包驱动 |
+| `find_asset.py` | 在原始 `.db` 里按字节搜资源名，定位它实际在哪个包 |
+| `find_pid.py` | 按对象 PID 在全部 `.db` 中定位所属包 |
+| `scan_name.py` | 全库字节级名字反查（不解 typetree） |
+| `ingq.py` | INGQ 路由表解析：QTS 资源 ID → 包名 |
+| `sf_only.py` | 只解出 `SF_*.bin`，不做 OBJ/TEX/GLB（大包快速扫描） |
+| `export_bank_mesh.py` | 从 SerializedFile 导出指定网格为静态 GLB（bind 姿势，无蒙皮） |
+| `spooky_hash.py` | Unity Hash128（SpookyHash V2）实现 + 骨骼哈希校验 |
+| `fix_orphan_skin.py` | 把「没有动画的骨」的权重重定向到有动画的祖先 |
 
 ---
 
@@ -315,6 +338,10 @@ value = minimum + bits * step                     # 逐位 LSB-first
 - **修 bug**：`load_scene` / `extract_anims` 只扫顶层目录 → 6 个包整包丢失（解包会多套一层）。
 - **修 bug**：`m_IndexBuffer` 为空时误判零面 → 导出空 GLB。
 - **修 bug**：Em 为整张纯白时仍挂 emissiveFactor=1 → 脸/部件渲成自发光白板（随机抽包验收时发现）。
+- **仓库整理**：删掉 13 个被取代或已走错的脚本（`build_glb` / `export_hero` / `build_anim_pack` /
+  `decode_dense` / `decode_stream` / `decode_compressed` / `map_dense` / `bind_map` / `export_bind` /
+  `legacy_export` / `legacy_world` / `extract_tex` / `diag_uv`）与 24 个探索期 scratch 脚本（`_probe/`），
+  根目录从 51 个 `.py` 降到 38 个；有用的 20 个独立工具单列在 §3.1。删除只发生在 git 树里，历史可追。
 - 实测：32 个包 → 54 个 GLB，209/247 个网格接上贴图（85%），13 个包 100% 匹配。
 
 ---
