@@ -140,6 +140,7 @@ python bind_tex.py   --glb 成品.glb --tex <贴图目录> --out 成品贴图版
 5. `Mask/M/RMA/Ramp/SSS/Diss` 只登记不接主链
 6. `alphaMode` 按 D 通道 alpha 覆盖率决定（0 → OPAQUE，<40% → MASK，≥40% → BLEND）；名字带 `_Alpha` 的叠加层强制 BLEND
 7. PNG 内嵌时上下翻转（Unity 的 UV 原点在左下，glTF 在左上）
+8. **Em 近似纯白时丢弃**：部分包的 Em 是整张纯白的占位图，直接配 `emissiveFactor=1` 会把整个部件渲成自发光白板（实测 `1506_HanXin_Face_Em` 均值 1.000，整张脸五官全没；同包 `Body_Em` 反而是均值 0.002 的正常黑底遮罩）。平均亮度 > 0.95 即按占位处理，不接 emissive
 
 匹配不上的网格，在 `<包目录>/alias.json` 里写一行即可，不用改代码：
 
@@ -313,6 +314,7 @@ value = minimum + bits * step                     # 逐位 LSB-first
 - **新增批量与配置**：`scripts/` 下的 `batch_hero.py` / `batch_tex.py` / `paths.py`，路径全部走环境变量。
 - **修 bug**：`load_scene` / `extract_anims` 只扫顶层目录 → 6 个包整包丢失（解包会多套一层）。
 - **修 bug**：`m_IndexBuffer` 为空时误判零面 → 导出空 GLB。
+- **修 bug**：Em 为整张纯白时仍挂 emissiveFactor=1 → 脸/部件渲成自发光白板（随机抽包验收时发现）。
 - 实测：32 个包 → 54 个 GLB，209/247 个网格接上贴图（85%），13 个包 100% 匹配。
 
 ---

@@ -247,6 +247,26 @@ def alpha_mode(cov):
     return 'BLEND', None
 
 
+def emissive_strength(png):
+    """返回 Em 通道的平均亮度（0..1）。
+
+    部分包的 Em 是整张纯白的占位图（实测 1506_HanXin_Face_Em mean=1.000），
+    直接配 emissiveFactor=1 会把整张脸渲成自发光白板——五官全没。
+    同包的 Body_Em 反而是 mean=0.002 的正常黑底遮罩，说明「白」不是自发光语义，
+    而是「该部件无自发光」。所以亮度接近 1 时就不接 emissive。
+    """
+    try:
+        from PIL import Image as _I
+        im = _I.open(png).convert('RGB')
+        im.thumbnail((128, 128))
+        px = list(im.getdata())
+        if not px:
+            return 0.0
+        return sum((r + g + b) / 3.0 for r, g, b in px) / (len(px) * 255.0)
+    except Exception:
+        return 0.0
+
+
 # ---------------- 主流程 ----------------
 
 def main():
@@ -328,11 +348,16 @@ def main():
             mat['normalTexture'] = {'index': ti, 'scale': 1.0}
             info['normal'] = os.path.basename(n['png'])
         if e and not a.no_embed:
-            pb, w, h = embed_png(BIN[0], e['png'], not a.no_flip)
-            BIN[0], ti = add_image(js, BIN[0], pb, sampler)
-            mat['emissiveTexture'] = {'index': ti}
-            mat['emissiveFactor'] = [1.0, 1.0, 1.0]
-            info['emissive'] = os.path.basename(e['png'])
+            es = emissive_strength(e['png'])
+            if es < 0.95:
+                pb, w, h = embed_png(BIN[0], e['png'], not a.no_flip)
+                BIN[0], ti = add_image(js, BIN[0], pb, sampler)
+                mat['emissiveTexture'] = {'index': ti}
+                mat['emissiveFactor'] = [1.0, 1.0, 1.0]
+                info['emissive'] = os.path.basename(e['png'])
+                info['emissive_mean'] = round(es, 3)
+            else:
+                info['emissive_skipped'] = 'Em 近似纯白(%.2f)，按占位遮罩跳过' % es
         js['materials'].append(mat)
         mat_cache[key] = (len(js['materials']) - 1, info)
         return mat_cache[key]
