@@ -28,7 +28,7 @@ CH_ALL = CH_COLOR | CH_NORMAL | CH_EMIT | CH_DATA
 
 # 叠加图层的标记：名字里带这些的不许抢主件（见 SKILL.md 铁律 5）
 LAYER_TOKENS = ('_Iris', '_Highlight', '_Decal', '_EyeShadow', '_EyesLash',
-                '_EyesMask', '_Lash')
+                '_EyesMask', '_EyeMask', '_Lash')
 
 TAIL_PARTS = ('_High', '_Low', '_Mid', '_LOD0', '_LOD1')
 
@@ -68,11 +68,18 @@ def write_glb(path, js, bin_):
 # ---------------- 贴图清单 ----------------
 
 def parse_tex_name(nm):
-    """`<stem>_<channel>_Show[N](_<HASH8>)` → (stem, channel)；不合格返回 (None, None)"""
+    """`<stem>_<channel>_Show[N](_<HASH8>)` → (stem, channel)；不合格返回 (None, None)
+
+    裸名兜底：包里有一批贴图**完全没有通道后缀**，名字就是 `Leg` / `Leg2` 这种
+    （Worker 导出的 `<name>_<HASH8>/` 目录名去尾哈希即得）。这类是漫反射本体，
+    通道记 D——否则整张被当成「无法解析」丢掉，网格只剩法线、渲出来一片白。
+    实测 3200015213 王昭君：Leg_High / Leg2_High 就是靠 `Leg` / `Leg2` 上色，
+    参考工程（人工做好）两张腿共用同一张 256 图，UV 各占左/右半区，完全吻合。
+    """
     nm = re.sub(r'_[0-9A-Fa-f]{8}$', '', nm)      # Worker 导出的 hash8 尾缀，语义无关
     m = re.match(r'^(?P<stem>.+)_(?P<ch>[A-Za-z0-9]+)_(?:Show\d*|\d+)$', nm)
     if not m:
-        return None, None
+        return (nm, 'D') if nm else (None, None)
     ch = m.group('ch')
     # 通道别名归一
     alias = {'mask': 'Mask', 'm': 'M', '3s': 'SSS', '3S': 'SSS',
@@ -202,6 +209,31 @@ def fallback_body(mesh, tex):
     return best, ('fallback_body' if body else 'fallback_form')
 
 
+def resolve_d_stem(stem, tex):
+    """命中 stem 但只有法线/遮罩、没有漫反射时，找同尾名的兄弟 stem 借 D。
+
+    血案（3200015213 王昭君）：`15213_WangZhaoJun_Leg` 这个 stem 只有 Mask 和 N，
+    漫反射放在裸名 `Leg` 里，结果两条腿渲成纯白。`Leg2` 同理，而且它的 N 也是
+    走 `..._Leg`（mesh_extends_stem），说明美术就是「腿的 D 用通用 Leg 图，
+    N/Mask 用带前缀的那张」。所以按「尾名」找 D 是对的。
+
+    只借 D，不换整个 stem——N/Mask/E 仍用原 stem 的，避免把法线也换错。
+    """
+    m = tex.get(stem) or {}
+    if 'D' in m or 'D2' in m:
+        return stem
+    tok = stem.split('_')[-1]
+    cands = [tok]
+    base = re.sub(r'\d+$', '', tok)          # Leg2 → Leg
+    if base != tok and len(base) >= 3:
+        cands.append(base)
+    for t in cands:
+        for s in tex:
+            if s.lower() == t.lower() and ('D' in tex[s] or 'D2' in tex[s]):
+                return s
+    return stem
+
+
 def pick(mats, ch):
     """从 stem→channel→row 里挑指定通道，跳过 layer 件（除非没有 main）"""
     row = mats.get(ch)
@@ -237,6 +269,52 @@ def add_image(js, bin_, png_bytes, sampler):
     img = len(js['images']) - 1
     js['textures'].append({'sampler': sampler, 'source': img})
     return bin_, len(js['textures']) - 1
+
+
+def read_uvs(js, bin_, prim):
+    """取该图元的 TEXCOORD_0（Unity UV，v 向上）"""
+    attrs = prim.get('attributes') or {}
+    if 'TEXCOORD_0' not in attrs:
+        return None
+    a = js['accessors'][attrs['TEXCOORD_0']]
+    bv = js['bufferViews'][a['bufferView']]
+    off = bv.get('byteOffset', 0) + a.get('byteOffset', 0)
+    stride = bv.get('byteStride') or 8
+    out = []
+    for k in range(a['count']):
+        p = off + k * stride
+        out.append(struct.unpack_from('<ff', bin_, p))
+    return out
+
+
+def uv_alpha_cov(png, uvs):
+    """按网格实际 UV 采样漫反射贴图的透明比例（0..1）。
+
+    为什么要按 UV 而不是整图：一张 1024 图集被 Skin/Skirt/YiFu 等十几件共用，
+    图集里大片留白是透明的，整图统计会得出 cov≈0.6 → 全部判成 BLEND，
+    结果衣服和身体一起发透、像没穿。按本网格的 UV 采样才是它真正用到的像素。
+    """
+    try:
+        from PIL import Image as _I
+        im = _I.open(png).convert('RGBA')
+        A = im.getchannel('A')
+        W, H = A.size
+        if A.getextrema()[0] == 255:
+            return 0.0
+        px = A.load()
+        bad = 0
+        n = 0
+        step = max(1, len(uvs) // 2000)
+        for i in range(0, len(uvs), step):
+            u, v = uvs[i]
+            x = int((u % 1.0) * (W - 1))
+            y = int((1.0 - (v % 1.0)) * (H - 1))     # Unity v 向上 → 图像 y 向下
+            if px[x, y] < 250:
+                bad += 1
+            n += 1
+        return (bad / n) if n else 0.0
+    except Exception:
+        return 0.0
 
 
 def alpha_mode(cov):
@@ -306,29 +384,45 @@ def main():
     rep = {'glb': a.glb, 'tex': a.tex, 'parts': [], 'unmatched': [], 'warn': []}
     mat_cache = {}
 
-    def build_mat(stem, force_blend=False):
-        """同一 stem 只建一份材质；返回 material index"""
-        key = (stem, force_blend)
+    def build_mat(stem, force_blend=False, uvs=None):
+        """同一 stem 只建一份材质；返回 material index
+
+        uvs 给了就按网格实际 UV 采样算 alpha，否则退回整图统计。
+        注意缓存键要带 alpha 结论——同 stem 被多件共享时（主体大图集），
+        各件 UV 落在图集不同区域，透明与否可能不一样，不能只按 stem 缓存。
+        """
+        # 先按 UV 判 alpha，再决定缓存键
+        _mats = tex.get(stem) or {}
+        _dstem = resolve_d_stem(stem, tex)
+        _dmats = tex.get(_dstem) or _mats
+        _d = _dmats.get('D') or _dmats.get('D2')
+        if _d and uvs:
+            cov = uv_alpha_cov(_d['png'], uvs)
+            _d['alpha_coverage'] = cov
+            _d['alpha_source'] = 'uv'
+        else:
+            cov = _d.get('alpha_coverage') if _d else 0.0
+            if _d and (cov is None or cov < 0):
+                try:
+                    from PIL import Image as _I
+                    _a = _I.open(_d['png']).convert('RGBA').getchannel('A')
+                    _a = _a.resize((128, 128))
+                    cov = sum(1 for v in _a.getdata() if v != 255) / 16384.0
+                    _d['alpha_coverage'] = cov
+                except Exception:
+                    cov = 0.0
+        _mode, _ = alpha_mode(cov)
+        key = (stem, force_blend, 'BLEND' if force_blend else _mode)
         if key in mat_cache:
             return mat_cache[key]
-        mats = tex.get(stem) or {}
-        d = mats.get('D') or mats.get('D2')
+        mats = _mats
+        d = _d
         n = mats.get('N')
         e = mats.get('E')
         mat = {'name': 'M_' + stem.replace('15703_', '').replace('BuZhiHuoWu_', ''),
                'doubleSided': True,
                'pbrMetallicRoughness': {'metallicFactor': 0.0,
                                         'roughnessFactor': 0.85}}
-        cov = d.get('alpha_coverage') if d else 0.0
-        if d and (cov is None or cov < 0):      # Worker 布局没有统计，就地算一次
-            try:
-                from PIL import Image as _I
-                _a = _I.open(d['png']).convert('RGBA').getchannel('A')
-                _a = _a.resize((128, 128))
-                cov = sum(1 for v in _a.getdata() if v != 255) / 16384.0
-                d['alpha_coverage'] = cov
-            except Exception:
-                cov = 0.0
         mode, cutoff = alpha_mode(cov)
         if force_blend:
             mode, cutoff = 'BLEND', None
@@ -382,7 +476,7 @@ def main():
                 pr['material'] = 0
                 rec['prims'].append({'i': pi, 'stem': None})
                 continue
-            mi, info = build_mat(stem, soft_blend)
+            mi, info = build_mat(stem, soft_blend, read_uvs(js, bin_, pr))
             pr['material'] = mi
             rec['prims'].append({'i': pi, 'stem': stem, 'mat': mi,
                                  'base': info.get('base'), 'alpha': info['alpha']})
