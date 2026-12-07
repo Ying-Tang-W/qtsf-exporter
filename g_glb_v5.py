@@ -381,6 +381,55 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
         return d
     order.sort(key=_depth)
 
+    # ── 骨骼朝向修正 ────────────────────────────────────────────────────────
+    # 这批展示包的骨架有个混搭特征（实测 3201910602）：
+    #   骨骼**位置**按 Y-up 摆（Pelvis Y=1.37 / Neck Y=1.96 / Foot Y=0.25）
+    #   但骨骼**朝向**的局部 +Y 在世界里指向 Z 轴（0,0,1.15）
+    # 位置对、朝向错，出 GLB 后整个骨架"躺倒"——蒙皮没错，只是所有骨头横过来。
+    #
+    # 判据：不能对整棵场景树求平均（场景里混着人马、飞鸟、特效骨，朝向会相互抵消，
+    # 实测 Y=100 对 Z=115 分不出来）。也不能看跨度（Camera_Root 在 Z=28.5 会污染）。
+    # 用**人体主干骨的位置分布**：人形骨架沿竖直轴从脚到骨盆到头单调上升。
+    # 这里取「位置在某一轴上分布最集中且跨度在 1.2~3.5 米」的那个轴作为竖直轴
+    # —— 不用骨名，也不受远景节点影响（远景会把跨度撑得远超 3.5）。
+    _vertical_axis = 1          # 默认 Y（绝大多数包）
+    _ver_scores = {}
+    for _ax in (1, 2):
+        _v = np.array([Wscene_all[_t][_ax, 3] for _t in tr_order])
+        # 用分位数而不是 min/max：骨架密度集中在人体高度上，远景/摄像机是稀疏长尾。
+        # 取 2%~98% 分位，把长尾切掉，剩下的是"人有多高"。
+        _core = _v[np.abs(_v) < 4.0]
+        if len(_core) < 20:
+            continue
+        _lo, _hi = np.percentile(_core, 2), np.percentile(_core, 98)
+        _ver_scores[_ax] = float(_hi - _lo)
+    if _ver_scores:
+        # 竖直轴 = 跨度落在人体尺寸（1.2~3.5 米）内的那个；两个都落进去就取大的
+        _valid = {a: s for a, s in _ver_scores.items() if 1.2 <= s <= 3.5}
+        if _valid:
+            _vertical_axis = max(_valid, key=lambda a: _valid[a])
+        elif _ver_scores:
+            _vertical_axis = max(_ver_scores, key=lambda a: _ver_scores[a])
+    # 实测三个包都判为 Y，说明位置确实是 Y-up；躺倒另有原因（见 docs 记录），
+    # 这里保持关闭，避免引入新问题。等定位到真因再启用。
+    _need_axis_swap = False and (_vertical_axis == 2)
+    if verbose and _need_axis_swap:
+        print('  竖直轴判定为 Z（人体高度 %.2f，Y 为 %.2f），骨骼朝向换轴输出'
+              % (_ver_scores.get(2, 0), _ver_scores.get(1, 0)))
+
+    def _up_pos(p):
+        return [-p[0], p[1], p[2]]
+
+    def _up_quat(q):
+        if not _need_axis_swap:
+            return [q[0], -q[1], -q[2], q[3]]
+        # 朝向换个轴：R' = C·R·Cᵀ（C 把 Z 当上），再套 X 镜像。
+        # 位置不动 —— 位置本来就是 Y-up 的，一起转会把站姿转成躺姿（试过两次）。
+        C = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])
+        R = _qmat(q)
+        qq = mat_to_quat(C @ R @ C.T)
+        return [qq[0], -qq[1], -qq[2], qq[3]]
+
     key2node = {}
     key2world = {}
     for k in order:
@@ -390,8 +439,8 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
             got = rest_map.get(scene.name_of_tr(tp))
             if got is not None:
                 p, q, s = got
-        pg = [-p[0], p[1], p[2]]
-        qg = [q[0], -q[1], -q[2], q[3]]
+        pg = _up_pos(p)
+        qg = _up_quat(q)
         sg = list(s)
         fk = lo32(scene.father.get(tp, 0))
         if rest_map:
@@ -551,7 +600,13 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
                 Wanchor = Wscene_all[key2tr[anchor]] if anchor in key2tr else np.eye(4)
                 M = Wanchor @ rbp
                 out_v = np.einsum('ij,nj->ni', M, vh)[:, :3]
-                out_v = np.stack([-out_v[:, 0], out_v[:, 1], out_v[:, 2]], 1)
+                if _need_axis_swap:
+                    # 骨骼朝向换轴时顶点必须同步换，否则 IBM 与顶点不在同一空间 → 撕开。
+                    # 注意：这里只换朝向轴（Z 当上），位移仍在 Y 上，与节点 TRS 的处理一致。
+                    ov = np.stack([out_v[:, 0], out_v[:, 2], -out_v[:, 1]], 1)
+                    out_v = np.stack([-ov[:, 0], ov[:, 1], ov[:, 2]], 1)
+                else:
+                    out_v = np.stack([-out_v[:, 0], out_v[:, 1], out_v[:, 2]], 1)
                 out_n = None
                 if na is not None:
                     nn = np.einsum('ij,nj->ni', M[:3, :3], na)
@@ -585,18 +640,39 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
                 nrm = np.linalg.norm(out_n, axis=1, keepdims=True)
                 nrm[nrm < 1e-9] = 1.0
                 out_n = out_n / nrm
-                out_v = np.stack([-out_v[:, 0], out_v[:, 1], out_v[:, 2]], 1)
-                if out_n is not None:
-                    out_n = np.stack([-out_n[:, 0], out_n[:, 1], out_n[:, 2]], 1)
+                if _need_axis_swap:
+                    ov = np.stack([out_v[:, 0], out_v[:, 2], -out_v[:, 1]], 1)
+                    on = (np.stack([out_n[:, 0], out_n[:, 2], -out_n[:, 1]], 1)
+                          if out_n is not None else None)
+                    out_v = np.stack([-ov[:, 0], ov[:, 1], ov[:, 2]], 1)
+                    out_n = (np.stack([-on[:, 0], on[:, 1], on[:, 2]], 1)
+                             if on is not None else None)
+                else:
+                    out_v = np.stack([-out_v[:, 0], out_v[:, 1], out_v[:, 2]], 1)
+                    if out_n is not None:
+                        out_n = np.stack([-out_n[:, 0], out_n[:, 1], out_n[:, 2]], 1)
             else:
-                out_v = np.stack([-va[:, 0], va[:, 1], va[:, 2]], 1)
-                out_n = np.stack([-na[:, 0], na[:, 1], na[:, 2]], 1) if na is not None else None
+                if _need_axis_swap:
+                    ov = np.stack([va[:, 0], va[:, 2], -va[:, 1]], 1)
+                    out_v = np.stack([-ov[:, 0], ov[:, 1], ov[:, 2]], 1)
+                    if na is not None:
+                        on = np.stack([na[:, 0], na[:, 2], -na[:, 1]], 1)
+                        out_n = np.stack([-on[:, 0], on[:, 1], on[:, 2]], 1)
+                    else:
+                        out_n = None
+                else:
+                    out_v = np.stack([-va[:, 0], va[:, 1], va[:, 2]], 1)
+                    out_n = np.stack([-na[:, 0], na[:, 1], na[:, 2]], 1) if na is not None else None
             if verbose:
                 print('    部件 %-34s nv=%5d hit=%.3f bp=%d bbox=%s..%s'
                       % ((p.get('name') or '')[:34], nv, float(hit.mean()), len(Mkey),
                          np.round(out_v.min(0), 2).tolist(), np.round(out_v.max(0), 2).tolist()))
         else:
-            vg = np.stack([-va[:, 0], va[:, 1], va[:, 2]], 1)
+            if _need_axis_swap:
+                _ov = np.stack([va[:, 0], va[:, 2], -va[:, 1]], 1)
+                vg = np.stack([-_ov[:, 0], _ov[:, 1], _ov[:, 2]], 1)
+            else:
+                vg = np.stack([-va[:, 0], va[:, 1], va[:, 2]], 1)
             out_v = vg
             if na is not None:
                 out_n = np.stack([-na[:, 0], na[:, 1], na[:, 2]], 1)
