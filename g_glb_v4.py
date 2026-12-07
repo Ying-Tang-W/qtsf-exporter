@@ -141,6 +141,34 @@ def static_world_matrix(mesh_pid, mesh2go, go2tr, scene):
     return scene.world_of_chain(tr)
 
 
+def _find_mesh_anywhere(sf_objs, path_id, cache={}):
+    """跨 SF 按 pathID 兜底找网格。
+
+    SMR 的 `m_Mesh` 是个 PPtr，fileID 在展示包里会是个**很大的数**（实测 64），
+    远超包内 SF 数量 —— 意思是「不是本文件的对象」。王者包的 PPtr 外部引用又是坏的
+    （m_External.pathName 空串，无法按 fileID 定位文件），所以没法老老实实顺着
+    fileID 找过去。
+
+    可行的替代：所有 SF 已经在内存里了，直接在**全部对象**里按 pathID 搜。同一份内容
+    在不同 SF 里 pathID 相同（导出时按内容派生），所以能自然撞上。
+
+    带进程内缓存：同一次运行里大量 SMR 共享少数几个 mesh，不缓存会退化成 O(SMR × 对象数)。
+    """
+    key = (id(sf_objs), path_id)
+    if key in cache:
+        return cache[key]
+    res = None
+    for sf in sf_objs:
+        for pid, o in sf.objects.items():
+            if o.class_id == 43 and pid == path_id:
+                res = (sf, pid)
+                break
+        if res:
+            break
+    cache[key] = res
+    return res
+
+
 def collect_parts(sf_objs, verbose=True, scene=None):
     """返回 (skinned_parts, static_parts)。
     skinned: {name, data, bone_pids(lo32), mesh_key}
@@ -174,6 +202,12 @@ def collect_parts(sf_objs, verbose=True, scene=None):
             if mkey in seen_mesh:
                 continue
             hit = mesh_reg.get(mkey)
+            if not hit:
+                # SMR 的 mesh 指针带一个跨文件的 fileID（实测可达 64，远超本包 SF 数），
+                # 说明它指向的是「别处的同名网格」。这里不退让成跳过，而是在**全部已加载
+                # SF** 里按 pathID 再兜一遍：王者包里同一个 pathID 经常在多份 SF 里都存在
+                # （导出时按内容派生的稳定 ID），跨文件引用就是靠这个「撞」上的。
+                hit = _find_mesh_anywhere(sf_objs, d['mesh'][1])
             if not hit:
                 continue
             msf, mpid = hit

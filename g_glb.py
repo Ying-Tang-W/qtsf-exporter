@@ -121,9 +121,16 @@ class MergedScene(Scene):
                     if pid in self.tr_pos:
                         self._note('Transform', pid, sfname)
                         continue
-                    t = o.read()
-                    p, q = t.m_LocalPosition, t.m_LocalRotation
-                    s = getattr(t, "m_LocalScale", None)
+                    # 大包里会有 typetree 读不出来的对象（实测 3200000000 的 8122 个 SF
+                    # 中存在 EOFError: read_int out of bounds）。一条读不了不该让整包失败 ——
+                    # Transform 只是拼骨架用的，读不出就跳过并计数，由调用方决定要不要在意。
+                    try:
+                        t = o.read()
+                        p, q = t.m_LocalPosition, t.m_LocalRotation
+                        s = getattr(t, "m_LocalScale", None)
+                    except Exception:
+                        self._note('TransformUnreadable', pid, sfname)
+                        continue
                     self.tr_pos[pid] = ((p.x, p.y, p.z), (q.x, q.y, q.z, q.w),
                                         (s.x, s.y, s.z) if s else (1.0, 1.0, 1.0))
                     gid = t.m_GameObject.path_id if t.m_GameObject else 0
@@ -264,7 +271,11 @@ def decode_smr(raw, mesh_registry=None, expect_bones=None):
             if not good:
                 continue
             mesh = pptr(raw, cnt_pos - 12)
-            if mesh[0] > 50 or mesh[1] == 0:
+            # mesh 的 fileID 上限：原本写死 50（假设「一个包不超过 50 个 SF」）。
+            # 展示包不满足这个假设 —— 实测 `3201990402` 有 109 个 SF，SMR 的 m_Mesh
+            # fileID 直接给到 64，被这条挡掉，结果 33 个 SMR 全部解析失败、整包零蒙皮件。
+            # 这里放宽到 512：只用来排除「明显不是 PPtr 的噪声值」，不再假装能判断文件数。
+            if mesh[0] > 512 or mesh[1] == 0:
                 continue
             bones = [pptr(raw, cnt_pos + 4 + 12 * k) for k in range(cnt)]
             cands.append({"mesh": mesh, "bones": bones, "root": rb, "bs": bs,

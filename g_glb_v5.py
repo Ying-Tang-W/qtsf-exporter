@@ -509,18 +509,66 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
             wgt = w.astype(np.float32)
 
             # 顶点烘焙：v' = Σ w · (W_scene[骨] · BP_part[骨]) · v
-            # BP 行序对应 SMR.m_Bones（p['bone_pids']），与 m_BoneNameHashes
-            # **不是同一套下标**，所以必须按「骨 key」建表，不能按下标硬对。
+            #
+            # ★ 关键：bindpose 第 i 行对应的是 m_BoneNameHashes[i] 那根骨，
+            #   **不是** SMR.m_Bones[i]（p['bone_pids']）。
+            #
+            #   依据是实测恒等式：所有网格都满足 len(m_BindPose) == len(m_BoneNameHashes)，
+            #   而 len(m_BoneNameHashes) 与 SMR 骨骼表长度**常常不等**（例：主身 74 骨，
+            #   头饰挂件 49 骨，伞 1 骨）—— 每个网格只记录自己用到的那几十根骨的子表。
+            #
+            #   旧代码按 bone_pids[i] 取 bp[i]，两者长度不等时：要么 break 掉剩下全部
+            #   （Mkey 只剩一两项），要么把 A 骨的矩阵配给 B 骨。表现就是配件飞走、
+            #   头冠掉脚下。按 hash 索引才是资源本来的语义。
             bp = md.get('bindpose') or []
+            hashes = list(md.get('bone_hashes') or [])
             Mkey = {}
-            for i, pid in enumerate(p.get('bone_pids') or []):
-                if i >= len(bp):
-                    break
-                kk = lo32(pid)
-                if kk in Mkey or kk not in key2tr:
-                    continue
-                Mkey[kk] = Wscene_all[key2tr[kk]] @ np.asarray(bp[i], dtype=np.float64).reshape(4, 4)
-            kl2 = np.array(sorted(Mkey.keys()), dtype=np.int64)
+            if bp and len(hashes) == len(bp):
+                for i, h in enumerate(hashes):
+                    kk = resolve_hash(h, hindex, prefer=set(p.get('bone_pids') or []))
+                    if kk is None or kk in Mkey or kk not in key2tr:
+                        continue
+                    Mkey[kk] = Wscene_all[key2tr[kk]] @ np.asarray(
+                        bp[i], dtype=np.float64).reshape(4, 4)
+            else:
+                # 极少见：没有 hashes 的网格，退回旧口径（按 bone_pids 下标）
+                for i, pid in enumerate(p.get('bone_pids') or []):
+                    if i >= len(bp):
+                        break
+                    kk = lo32(pid)
+                    if kk in Mkey or kk not in key2tr:
+                        continue
+                    Mkey[kk] = Wscene_all[key2tr[kk]] @ np.asarray(
+                        bp[i], dtype=np.float64).reshape(4, 4)
+            # 刚性挂件兜底：bindpose 极少（伞 / 灯笼 / 单个挂坠）时，整件按一份矩阵烘，
+            # 不参与逐骨蒙皮。判据用「bindpose 数远少于本部件权重实际引用的骨数」。
+            rbp = None
+            if 0 < len(bp) <= 2:
+                rbp = np.asarray(bp[0], dtype=np.float64).reshape(4, 4)
+            if rbp is not None:
+                # 挂件的世界矩阵取自它挂的那根骨（bone_pids[0]），取不到就用单位阵
+                anchor = lo32((p.get('bone_pids') or [0])[0])
+                Wanchor = Wscene_all[key2tr[anchor]] if anchor in key2tr else np.eye(4)
+                M = Wanchor @ rbp
+                out_v = np.einsum('ij,nj->ni', M, vh)[:, :3]
+                out_v = np.stack([-out_v[:, 0], out_v[:, 1], out_v[:, 2]], 1)
+                out_n = None
+                if na is not None:
+                    nn = np.einsum('ij,nj->ni', M[:3, :3], na)
+                    ln = np.linalg.norm(nn, axis=1, keepdims=True)
+                    ln[ln < 1e-9] = 1.0
+                    nn = nn / ln
+                    out_n = np.stack([-nn[:, 0], nn[:, 1], nn[:, 2]], 1)
+                jnt = np.zeros((nv, 4), dtype=np.uint16)
+                wgt = np.zeros((nv, 4), dtype=np.float32)
+                wgt[:, 0] = 1.0
+                if verbose:
+                    print('    配件 %-30s 单 BP 刚性烘焙（bp=%d, bones=%d）'
+                          % ((p.get('name') or '')[:30], len(bp), len(p.get('bone_pids') or [])))
+                Mkey = {anchor: M}      # 让下面的分支跳过重算
+                kl2 = np.array([])
+            else:
+                kl2 = np.array(sorted(Mkey.keys()), dtype=np.int64)
             if len(kl2):
                 kpos2 = np.array([key2node.get(k, 0) for k in kl2], dtype=np.int64)
                 w2 = np.clip(np.searchsorted(kl2, jk), 0, len(kl2) - 1)
