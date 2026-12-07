@@ -13,7 +13,7 @@
 
 用法：python worker_tex.py <db1> [db2] --out <贴图目录> [--cache <缓存目录>]
 """
-import os, sys, json, subprocess, time, shutil
+import os, sys, json, subprocess, time, shutil, threading, collections
 
 # 外部依赖：仓库不带这个二进制，用环境变量指向自己的安装位置
 WORKER = (os.environ.get('HOK_WORKER')
@@ -21,6 +21,23 @@ WORKER = (os.environ.get('HOK_WORKER')
 
 
 class Worker:
+    """Hok.Worker.exe 的 JSON-RPC 客户端。
+
+    ★ stderr 必须由独立线程持续读走（2026-12-08 修的真 bug）
+    --------------------------------------------------------
+    Worker 是个话痨：一次 load 能往 stderr 吐几千行 [Info]/[Warning]/[Error]。
+    旧实现把 stderr 接到 PIPE 却**从不读**，管道缓冲区（Windows 默认约 4KB~64KB）
+    写满后 Worker 就阻塞在 fwrite 上，永远回不到写 stdout 那一步，而我们在
+    stdout.readline() 里死等 —— 双方互锁，表现为"worker 卡死"。
+
+    实测证据：同一个 3200014110 包，直接 Popen 并起线程读 stderr 后，
+    load 在 60s 内正常返回 {"ok":true,"count":3659}，stderr 里却有 6555 行日志。
+    也就是说包没问题、Worker 没死，是客户端漏读把双方拖死了。
+
+    之前 554MB 那个大包"卡 900 秒"，八成也是同一个原因：包越大日志越多，
+    越早触发死锁。
+    """
+
     def __init__(self, cache):
         if not os.path.exists(WORKER):
             raise SystemExit('Hok.Worker.exe 不存在：%s\n'
@@ -30,6 +47,19 @@ class Worker:
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   text=True, encoding='utf-8', errors='replace', bufsize=1)
         self.n = 0
+        self.errbuf = collections.deque(maxlen=4000)   # 只留尾部，够诊断用
+        self._err_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._err_thread.start()
+
+    def _drain_stderr(self):
+        try:
+            for line in self.p.stderr:
+                self.errbuf.append(line.rstrip('\n'))
+        except Exception:
+            pass
+
+    def _errtail(self, n=12):
+        return '\n'.join(list(self.errbuf)[-n:])
 
     def call(self, method, payload, timeout=300):
         self.n += 1
@@ -39,10 +69,12 @@ class Worker:
         self.p.stdin.flush()
         t0 = time.time()
         while True:
+            if time.time() - t0 > timeout:
+                raise RuntimeError('worker 超时 %ds；stderr 尾部:\n%s'
+                                   % (timeout, self._errtail()))
             line = self.p.stdout.readline()
             if not line:
-                err = self.p.stderr.read()[:400] if self.p.stderr else ''
-                raise RuntimeError('worker 退出: %s' % err)
+                raise RuntimeError('worker 退出: %s' % self._errtail())
             line = line.strip()
             if not line.startswith('{'):
                 continue

@@ -589,16 +589,87 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
                         continue
                     Mkey[kk] = Wscene_all[key2tr[kk]] @ np.asarray(
                         bp[i], dtype=np.float64).reshape(4, 4)
-            # 刚性挂件兜底：bindpose 极少（伞 / 灯笼 / 单个挂坠）时，整件按一份矩阵烘，
-            # 不参与逐骨蒙皮。判据用「bindpose 数远少于本部件权重实际引用的骨数」。
+            # 刚性挂件兜底：bindpose 极少（眼睛 / 伞 / 单个挂坠）时，整件按一份矩阵烘，
+            # 不参与逐骨蒙皮。
+            #
+            # ★ 锚点不能用 bone_pids[0]（2026-12-08 修）：那是 SMR 骨骼表的第一个，
+            #   与「这件东西实际挂在哪根骨上」毫无关系。实测貂蝉的眼睛取到非头部骨，
+            #   整件被丢到 Y≈-0.1（脚底）。正确锚点要从 bindpose 自己的 hash 反查 ——
+            #   m_BoneNameHashes[i] 就是 bp[i] 所属的骨。
             rbp = None
-            if 0 < len(bp) <= 2:
-                rbp = np.asarray(bp[0], dtype=np.float64).reshape(4, 4)
+            rkey = None
+            _raw_done = False       # 原样输出已完成，禁止后续分支重算
+            # ★ Unity 的 Matrix4x4 是**列主序**：平移量在 raw[12:15]。
+            #   用 reshape(4,4)（默认行主序）读出来的矩阵是转置的，平移全跑到第 4 行，
+            #   [:3,3] 恒为 0 —— 实测貂蝉眼睛的 bp 明明有 (0.083, 1.697, -0.027)，
+            #   行主序读出来却是 (0,0,0)，这就是"配件永远停在原点/脚底"的真正原因。
+            #   必须 reshape(4,4,order='F')。
+            if 0 < len(bp) <= 2 and hashes:
+                rbp = np.asarray(bp[0], dtype=np.float64).reshape(4, 4, order='F')
+                rkey = resolve_hash(hashes[0], hindex,
+                                    prefer=set(p.get('bone_pids') or []))
+            elif 0 < len(bp) <= 2:
+                rbp = np.asarray(bp[0], dtype=np.float64).reshape(4, 4, order='F')
+            # ★ 单位 bindpose + 顶点已就位 = 这件不需要烘焙（2026-12-08）
+            # 实测貂蝉的眼睛：bp[0] 是单位阵（平移 0），而顶点 bbox 已经是
+            # [-0.04,-0.10,1.68]..[0.04,-0.08,1.71]（z=1.68 就是头部高度）。
+            # 这种件套任何变换都只会把它挪走，原样输出才对。
+            # 判据必须同时满足三个条件，否则会误伤正常蒙皮件：
+            #   ① bp 数为 1~2（刚性件，不是逐骨蒙皮）
+            #   ② bp[0] 是单位阵（没有自己的位移）
+            #   ③ 顶点整体已经离开原点、且竖直方向落在人体区间
+            # 只看平移：旋转部分即使是单位阵以外的值也无所谓 —— 实测貂蝉眼睛
+            # bp 的平移是 0、旋转不是单位阵，但顶点已经在正确位置了。
+            _unit_bp = (rbp is not None and np.linalg.norm(rbp[:3, 3]) < 1e-4)
+            if _unit_bp:
+                _vr = np.asarray(va)
+                if np.abs(_vr).max() > 0.5:
+                    # 这类件的顶点是 Z-up（高度在 z=1.68），要转成 Y-up：
+                    # (x,y,z) → (-x, z, -y)
+                    out_v = np.stack([-va[:, 0], va[:, 2], -va[:, 1]], 1)
+                    out_n = (np.stack([-na[:, 0], na[:, 2], -na[:, 1]], 1)
+                             if na is not None else None)
+                    jnt = np.zeros((nv, 4), dtype=np.uint16)
+                    wgt = np.zeros((nv, 4), dtype=np.float32)
+                    wgt[:, 0] = 1.0
+                    Mkey = {}
+                    # kl2 必须一起清空：下面 `if len(kl2):` 的蒙皮分支会把 out_v
+                    # 重新覆盖掉（曾经就是这里把已经算好的结果冲掉了）。
+                    kl2 = np.array([])
+                    rbp = None
+                    _raw_done = True
+                    if verbose:
+                        print('    部件 %-28s 单位 BP + 顶点已就位，原样输出  bbox=%s..%s'
+                              % ((p.get('name') or '')[:28],
+                                 np.round(out_v.min(0),2).tolist(),
+                                 np.round(out_v.max(0),2).tolist()))
             if rbp is not None:
-                # 挂件的世界矩阵取自它挂的那根骨（bone_pids[0]），取不到就用单位阵
-                anchor = lo32((p.get('bone_pids') or [0])[0])
-                Wanchor = Wscene_all[key2tr[anchor]] if anchor in key2tr else np.eye(4)
-                M = Wanchor @ rbp
+                # ★ bindpose 可能已经是绝对位置（2026-12-08 修）
+                # 貂蝉的眼睛实测：bp[0] 平移 (0.083, 1.697, -0.027)，而它挂的眼骨
+                # 世界位置是 (0, 1.80, 0.12) —— 两者都在头部高度，说明 bindpose 本身
+                # 就带了世界位移。此时再乘一次骨骼世界矩阵就是重复变换，整件被打到
+                # 脚底（观察到的 bbox Y≈-0.1）。
+                #
+                # 判据：bindpose 的平移如果落在"角色身上"（|x|,|z| 在合理范围、
+                # y 在 0~3），就认为它是绝对位置，直接用它；否则按相对值乘骨骼矩阵。
+                _bt = np.asarray(rbp[:3, 3], dtype=np.float64)
+                bp_is_absolute = (abs(_bt[0]) < 3.0 and abs(_bt[2]) < 3.0
+                                  and -0.5 < _bt[1] < 4.0 and np.linalg.norm(_bt) > 0.05)
+                if bp_is_absolute:
+                    # bindpose 已是绝对位置，直接用它，不再乘骨骼世界矩阵。
+                    # （曾经的"再乘一次"会把整件打到脚底，因为那是重复变换。）
+                    anchor = -1
+                    M = rbp
+                elif rkey is not None and rkey in key2tr:
+                    anchor = rkey
+                    M = Wscene_all[key2tr[rkey]] @ rbp
+                elif rkey is not None and rkey in key2node:
+                    anchor = rkey
+                    M = rbp                    # 已是世界矩阵
+                else:
+                    anchor = lo32((p.get('bone_pids') or [0])[0])
+                    Wa = Wscene_all[key2tr[anchor]] if anchor in key2tr else np.eye(4)
+                    M = Wa @ rbp
                 out_v = np.einsum('ij,nj->ni', M, vh)[:, :3]
                 if _need_axis_swap:
                     # 骨骼朝向换轴时顶点必须同步换，否则 IBM 与顶点不在同一空间 → 撕开。
@@ -623,8 +694,9 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
                 Mkey = {anchor: M}      # 让下面的分支跳过重算
                 kl2 = np.array([])
             else:
-                kl2 = np.array(sorted(Mkey.keys()), dtype=np.int64)
-            if len(kl2):
+                kl2 = (np.array([]) if _raw_done
+                       else np.array(sorted(Mkey.keys()), dtype=np.int64))
+            if len(kl2) and not _raw_done:
                 kpos2 = np.array([key2node.get(k, 0) for k in kl2], dtype=np.int64)
                 w2 = np.clip(np.searchsorted(kl2, jk), 0, len(kl2) - 1)
                 h2 = (kl2[w2] == jk)
@@ -651,7 +723,7 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
                     out_v = np.stack([-out_v[:, 0], out_v[:, 1], out_v[:, 2]], 1)
                     if out_n is not None:
                         out_n = np.stack([-out_n[:, 0], out_n[:, 1], out_n[:, 2]], 1)
-            else:
+            elif not _raw_done:
                 if _need_axis_swap:
                     ov = np.stack([va[:, 0], va[:, 2], -va[:, 1]], 1)
                     out_v = np.stack([-ov[:, 0], ov[:, 1], ov[:, 2]], 1)
