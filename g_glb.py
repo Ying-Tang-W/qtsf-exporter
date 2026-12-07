@@ -83,20 +83,44 @@ class Scene:
 
 
 class MergedScene(Scene):
-    """跨文件合并的 Transform 树（骨骼可能引用其它文件里的 rig 预制体）"""
+    """跨文件合并的 Transform 树（骨骼可能引用其它文件里的 rig 预制体）
+
+    合并会把所有 SF 的对象塞进一张按 pathID 索引的大表，等于「不分文件，全都当同一个
+    池子」。这绕开了「PPtr 的 m_FileID 指向哪个文件」这个难题（王者的 m_External
+    pathName 从第二条起全是空串，按 fileID 找文件根本找不到），但代价是**不同文件里
+    同 pathID 的对象会撞车**，撞了就是静默串号 —— 最难查的一类 bug。
+
+    实测撞车确实存在（群里已在 MonoScript 上撞过；王者存在同 pathID 的不同对象）。
+    这里不改成 (fileID, pathID) 复合键（那要连带改 PPtr 解析全链，风险远大于收益），
+    只做两件事：
+      1. 首次撞车时记进 self.collisions，build 时打印前几条；
+      2. 保留「先来先赢」的原行为，保证既有产物逐字节不变。
+    """
 
     def __init__(self, main_sf, all_sfs):
         super().__init__(main_sf)
+        self.collisions = []          # [(kind, pid, 先到的 sf 名, 后来的 sf 名)]
+        self._src = {}                # pid -> sf.name（只为碰撞报告服务）
+        for pid in self.tr_pos:
+            self._src[pid] = getattr(main_sf, 'name', '?')
         for sf in all_sfs:
             if sf is main_sf:
                 continue
+            sfname = getattr(sf, 'name', '?')
             for pid, o in sf.objects.items():
-                if o.class_id == 1 and pid not in self.go_name:
-                    try:
-                        self.go_name[pid] = o.read().m_Name
-                    except Exception:
-                        pass
-                elif o.class_id == 4 and pid not in self.tr_pos:
+                if o.class_id == 1:
+                    if pid in self.go_name:
+                        self._note('GameObject', pid, sfname)
+                    else:
+                        try:
+                            self.go_name[pid] = o.read().m_Name
+                            self._src[pid] = sfname
+                        except Exception:
+                            pass
+                elif o.class_id == 4:
+                    if pid in self.tr_pos:
+                        self._note('Transform', pid, sfname)
+                        continue
                     t = o.read()
                     p, q = t.m_LocalPosition, t.m_LocalRotation
                     s = getattr(t, "m_LocalScale", None)
@@ -107,6 +131,29 @@ class MergedScene(Scene):
                     fpid = t.m_Father.path_id if t.m_Father else 0
                     self.father[pid] = fpid
                     self.kids[fpid].append(pid)
+                    self._src[pid] = sfname
+
+    def _note(self, kind, pid, later_sf):
+        if len(self.collisions) < 200:
+            self.collisions.append((kind, pid, self._src.get(pid, '?'), later_sf))
+
+    def report_collisions(self, verbose=True):
+        """撞车是「可能串号」的信号，必须让人看见，不能沉默。"""
+        if not self.collisions:
+            return 0
+        if verbose:
+            print('  ! pathID 跨 SF 撞车 %d 处（保留先到者，可能串号）:'
+                  % len(self.collisions))
+            seen = set()
+            for kind, pid, a, b in self.collisions:
+                key = (kind, a, b)
+                if key in seen:
+                    continue
+                seen.add(key)
+                print('      %-12s pid=%d  %s → %s' % (kind, pid, a, b))
+                if len(seen) >= 6:
+                    break
+        return len(self.collisions)
 
 
 def identity4():

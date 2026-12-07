@@ -44,7 +44,11 @@ def load_scene(rb):
     if not sfs:
         raise SystemExit('没有可用 SF: %s' % rb)
     ssf = max(sfs, key=lambda s: sum(1 for o in s.objects.values() if o.class_id == 4))
-    return MergedScene(ssf, sfs), sfs
+    scene = MergedScene(ssf, sfs)
+    # 撞车报告：PPtr 的 fileID 在王者包里不可靠（m_External.pathName 空串），本实现靠
+    # 「合并成一张 pathID 大表」绕开找文件这一步，代价是同 pathID 会串号。宁可吵一点。
+    scene.report_collisions()
+    return scene, sfs
 
 
 def scan_clips(anim_dir, name_filter=None, skip_scene=False):
@@ -93,6 +97,10 @@ def main():
     ap.add_argument('--static-prefix', default=None,
                     help='人物本体是静态网格时（西施 Face/Hair/Sleeve/Skirt），'
                          '用该子串把静态件也带进 GLB')
+    ap.add_argument('--rig-filter', dest='rig_filter', action='store_true', default=True,
+                    help='人物筛选按骨架归属（默认，纯数据判据）')
+    ap.add_argument('--no-rig-filter', dest='rig_filter', action='store_false',
+                    help='改用关键词版筛选（Bip001 前缀 + 部件名关键词），用于 A/B 对比')
     a = ap.parse_args()
 
     t0 = time.time()
@@ -132,7 +140,8 @@ def main():
 
     gltf = export_glb_v5(scene, skinned, static, a.out, anim_clips=clips,
                          only_human=not a.all_parts, rig_root=a.rig,
-                         rest_rig=a.rest_rig, static_prefix=a.static_prefix)
+                         rest_rig=a.rest_rig, static_prefix=a.static_prefix,
+                         rig_filter=a.rig_filter)
     # 以实际写进 GLB 的动画为准（解析成功但一条通道都落不上的片段要如实标成失败）
     written = {x['name'] for x in (gltf.get('animations') or [])}
 

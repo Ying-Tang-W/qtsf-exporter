@@ -114,9 +114,19 @@ def load_inventory(tex_dir):
 
 
 def index_textures(rows):
-    """stem → channel → row"""
+    """stem → channel → row，同时统计「同名同通道被顶掉」的情况。
+
+    旧实现用 `setdefault(stem, {}).setdefault(ch, r)`：同一 stem 同一通道出现第二张时
+    **静默丢弃**，且不留痕。Worker 导出的目录名带 pathId 派生的 hash8 尾缀，正常不会重名，
+    但一旦重名（同一部件两个 hash、或 worker 重复导出），被丢掉的那张就再也没人知道，
+    排查时只能看到「明明有这张图却没接上」。
+
+    这里保留「先到者胜」的原行为（保证既有产物不变），但把被顶掉的记进
+    returns 的 dropped 列表，由调用方决定打印或落盘。
+    """
     out = {}
     allstems = []
+    dropped = []
     for r in rows:
         stem, ch = parse_tex_name(r['name'])
         r['stem'], r['channel'] = stem, ch
@@ -124,10 +134,15 @@ def index_textures(rows):
             r['role'] = 'ignored'
             continue
         r['role'] = 'layer' if any(k.lower() in r['name'].lower() for k in LAYER_TOKENS) else 'main'
-        out.setdefault(stem, {}).setdefault(ch, r)
+        slot = out.setdefault(stem, {})
+        if ch in slot:
+            dropped.append({'stem': stem, 'channel': ch,
+                            'kept': slot[ch]['name'], 'dropped': r['name']})
+            continue
+        slot[ch] = r
         if stem not in allstems:
             allstems.append(stem)
-    return out, allstems
+    return out, allstems, dropped
 
 
 # ---------------- 网格 → 贴图 ----------------
@@ -232,15 +247,6 @@ def resolve_d_stem(stem, tex):
             if s.lower() == t.lower() and ('D' in tex[s] or 'D2' in tex[s]):
                 return s
     return stem
-
-
-def pick(mats, ch):
-    """从 stem→channel→row 里挑指定通道，跳过 layer 件（除非没有 main）"""
-    row = mats.get(ch)
-    if not row:
-        return None
-    globals()['_fallback'] = row if row.get('role') == 'layer' else None
-    return row if row.get('role') == 'main' else None
 
 
 # ---------------- 图像 ----------------
@@ -360,7 +366,7 @@ def main():
 
     js, bin_ = read_glb(a.glb)
     rows = load_inventory(a.tex)
-    tex, _ = index_textures(rows)
+    tex, _, dropped = index_textures(rows)
     alias = json.load(open(a.alias, encoding='utf-8')) if a.alias else {}
 
     js.setdefault('materials', [])
@@ -381,8 +387,11 @@ def main():
     js['images'] = []
     BIN = [bin_]
 
-    rep = {'glb': a.glb, 'tex': a.tex, 'parts': [], 'unmatched': [], 'warn': []}
+    rep = {'glb': a.glb, 'tex': a.tex, 'parts': [], 'unmatched': [], 'warn': [],
+           'dup_dropped': dropped}
     mat_cache = {}
+    if dropped:
+        print('  ! 同名同通道贴图 %d 张被先到者顶掉（明细见 report.dup_dropped）' % len(dropped))
 
     def build_mat(stem, force_blend=False, uvs=None):
         """同一 stem 只建一份材质；返回 material index

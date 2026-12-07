@@ -60,18 +60,39 @@ dg = bpy.context.evaluated_depsgraph_get()
 mn = Vector((1e9, 1e9, 1e9))
 mx = Vector((-1e9, -1e9, -1e9))
 n = 0
+skipped = 0
 for o in bpy.data.objects:
     if o.type != 'MESH':
+        continue
+    # 骨骼显示球要排除在取景包围盒之外（C1）。
+    # Blender 导入 glTF 的骨骼时会生成 42 顶点的「棱角球」等显示用网格，
+    # 它们没有 glTF_not_exported 标记，会被算进 bbox —— 实测把 bbox 撑到 6.09，
+    # 相机按 FOV 反算的距离跟着变远，人物在验收图里只有画面一小块。
+    # 判据只看顶点数：真实部件最少的实测是 64 顶点（EyeGlow），骨骼球是 42，
+    # 阈值取 60 就能干净分开，不依赖骨名（不认英雄、不认命名）。
+    if len(o.data.vertices) < 60:
+        skipped += 1
         continue
     for c in o.evaluated_get(dg).bound_box:
         w = o.matrix_world @ Vector(c)
         mn = Vector((min(mn[i], w[i]) for i in range(3)))
         mx = Vector((max(mx[i], w[i]) for i in range(3)))
     n += 1
+if n == 0:            # 全被过滤掉了（极端情况：只剩骨骼显示球）→ 退回不过滤再算一遍
+    for o in bpy.data.objects:
+        if o.type != 'MESH':
+            continue
+        for c in o.evaluated_get(dg).bound_box:
+            w = o.matrix_world @ Vector(c)
+            mn = Vector((min(mn[i], w[i]) for i in range(3)))
+            mx = Vector((max(mx[i], w[i]) for i in range(3)))
+        n += 1
+    p('WARN 取景时所有网格都被判定为骨骼显示球，已不过滤重算（meshes=%d）' % n)
 ctr = (mn + mx) / 2
 size = max((mx - mn).length, 0.5)
-p('meshes=%d bbox=%s..%s size=%.2f' % (n, tuple(round(x, 2) for x in mn),
-                                       tuple(round(x, 2) for x in mx), size))
+p('meshes=%d (跳过骨骼球 %d) bbox=%s..%s size=%.2f'
+  % (n, skipped, tuple(round(x, 2) for x in mn),
+     tuple(round(x, 2) for x in mx), size))
 
 cam_data = bpy.data.cameras.new('C')
 cam_data.lens = 45

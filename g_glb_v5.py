@@ -22,6 +22,7 @@ import os, sys, json, struct, collections, zlib
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# 默认人物筛选策略；运行时由 export_glb_v5(rig_filter=...) 覆盖，make_hero --rig-filter 可切
 RIG_FILTER = True      # True: 按骨架归属筛人物（通用）；False: 旧的关键词版
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
@@ -167,7 +168,12 @@ def _qmat(q):
 
 def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
                   keep_all_bones=False, only_human=True, verbose=True, rig_root=None,
-                  rest_rig=None, static_prefix=None):
+                  rest_rig=None, static_prefix=None, rig_filter=True):
+    """rig_filter：人物筛选走哪条路
+        True （默认）= 骨架归属（split_human_rig，纯数据判据，不认骨名/部件名）
+        False        = 关键词版（split_human，靠 Bip001 前缀 + 部件名关键词）
+    做成参数是为了 A/B 对比：默认行为与旧版逐字节一致。
+    """
     B = GlbBuilder()
     nodes, meshes, root_nodes = [], [], []
     M4 = np.eye(4); M4[0, 0] = -1.0
@@ -177,7 +183,7 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
     if only_human:
         from g_glb_v4 import build_bones, split_human, split_human_rig, split_by_rig_root
         bones_all = build_bones(skinned, scene, verbose=False)
-        if RIG_FILTER:
+        if rig_filter:
             keep_a, keys_a = split_human_rig(skinned, bones_all, verbose=verbose)
             # 关键词版兜底：小块器官（眼睛/睫毛这类挂在独立子层级上的）
             # 靠骨架归属会判成别的分量，用旧规则补回来（只做并集，不删减）。
@@ -312,7 +318,7 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
         need = set(key2tr.keys())
     if hero_keys is not None:
         need &= hero_keys
-    if RIG_FILTER and hero_keys is not None:
+    if rig_filter and hero_keys is not None:
         # 人物骨架整套都留：头发/飘带/Twist 这类骨不绑网格，但动画要驱动它们，
         # 只留「被权重引用的骨」会把这些通道整段丢掉（昭君 95 根 Bip001 只剩 57）。
         need |= hero_keys
