@@ -124,8 +124,12 @@ def resolve_hash(h, index, prefer=None, must=None):
             if c in prefer:
                 return c
     if must is not None:
+        cands = [c for c in cands if c in must]
+        if not cands:
+            return None
+    if prefer is not None:
         for c in cands:
-            if c in must:
+            if c in prefer:
                 return c
     return cands[0]
 
@@ -535,14 +539,15 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
             w = w / ssum
             hashes = list(geom['bone_hashes'])
             prefer = set(skinned_part['bone_pids'])
-            hk = np.zeros(len(hashes), dtype=np.int64)
+            hk = np.full(len(hashes), -1, dtype=np.int64)
             nbad = 0
             for i, h in enumerate(hashes):
-                k = resolve_hash(h, hindex, prefer=prefer)
+                # 只允许解析到本次实际保留的骨架节点，绝不把未知骨骼伪装成 0 号骨。
+                k = resolve_hash(h, hindex, prefer=prefer, must=key2node)
                 if k is None:
                     nbad += 1
-                    k = 0
-                hk[i] = k
+                else:
+                    hk[i] = k
             if nbad and verbose:
                 print('    ! %s 有 %d 个骨骼 hash 解析不出，权重会缺失' % (p.get('name'), nbad))
             if len(hashes):
@@ -554,6 +559,14 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
             where = np.clip(np.searchsorted(kl, jk), 0, max(0, len(kl) - 1))
             hit = (kl[where] == jk) if len(kl) else np.zeros_like(jk, dtype=bool)
             jglob = kpos[np.where(hit, where, 0)].astype(np.uint16)
+            # 未解析/未保留的影响必须清零并重新归一化，不能把其权重送给 0 号骨。
+            w = np.where(hit, w, 0.0)
+            wsum = w.sum(axis=1, keepdims=True)
+            invalid_vertices = (wsum[:, 0] < 1e-8)
+            if invalid_vertices.any():
+                raise ValueError('%s: %d 个顶点没有任何可解析的蒙皮骨骼，拒绝输出错误绑定'
+                                 % (p.get('name') or 'mesh', int(invalid_vertices.sum())))
+            w /= wsum
             jnt = jglob
             wgt = w.astype(np.float32)
 
@@ -709,9 +722,10 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
                     out_v += wv * (np.einsum('nij,nj->ni', Mk, vh)[:, :3])
                     if out_n is not None:
                         out_n += wv * (np.einsum('nij,nj->ni', Mk[:, :3, :3], na))
-                nrm = np.linalg.norm(out_n, axis=1, keepdims=True)
-                nrm[nrm < 1e-9] = 1.0
-                out_n = out_n / nrm
+                if out_n is not None:
+                    nrm = np.linalg.norm(out_n, axis=1, keepdims=True)
+                    nrm[nrm < 1e-9] = 1.0
+                    out_n = out_n / nrm
                 if _need_axis_swap:
                     ov = np.stack([out_v[:, 0], out_v[:, 2], -out_v[:, 1]], 1)
                     on = (np.stack([out_n[:, 0], out_n[:, 2], -out_n[:, 1]], 1)
