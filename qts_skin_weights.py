@@ -64,6 +64,19 @@ def stream_strides(channels):
     return st
 
 
+def _validate_channel_span(ch, stride, label):
+    """确保单个通道完整落在其 vertex stream 的 stride 内。"""
+    dim = int(_field(ch, 'dimension', 0))
+    offset = int(_field(ch, 'offset', -1))
+    if dim <= 0 or offset < 0:
+        raise ValueError('%s 通道维度/偏移非法: dimension=%d offset=%d'
+                         % (label, dim, offset))
+    size = _channel_size(ch)
+    if size <= 0 or offset + size > stride:
+        raise ValueError('%s 通道越过 stream stride: offset=%d size=%d stride=%d'
+                         % (label, offset, size, stride))
+
+
 def decode_weights(mesh_obj, verbose=False):
     """解出真实 BlendWeights / BlendIndices。
 
@@ -89,6 +102,9 @@ def decode_weights(mesh_obj, verbose=False):
     # dw==0 是 Unity 的纯刚性优化：只有骨索引、没有权重通道（权重恒 1）
     if dw not in (0, di):
         return None
+    # 无权重流表示纯刚性顶点；只有单个索引才有明确语义。
+    if dw == 0 and di != 1:
+        raise ValueError('纯刚性权重布局必须 di=1，实际 di=%d' % di)
     if dw and _field(cw, 'stream') != _field(ci, 'stream'):
         return None
     if _field(ci, 'format') != 10:
@@ -96,9 +112,22 @@ def decode_weights(mesh_obj, verbose=False):
     if dw and _field(cw, 'format') != 0:
         return None
 
-    strides = stream_strides(channels)
-    s = _field(ci, 'stream')
-    stride = strides[s]
+    # 先做结构预检，再创建 numpy 视图；避免异常偏移把相邻 stream
+    # 的字节误读成合法权重/索引。
+    try:
+        s = int(_field(ci, 'stream', -1))
+        ws = int(_field(cw, 'stream', -1)) if dw else s
+        if s < 0 or (dw and ws != s):
+            raise ValueError('BlendWeights/BlendIndices stream 编号不一致或非法')
+        strides = stream_strides(channels)
+        if s not in strides:
+            raise ValueError('BlendIndices 指向不存在的 stream %d' % s)
+        stride = strides[s]
+        _validate_channel_span(ci, stride, 'BlendIndices')
+        if dw:
+            _validate_channel_span(cw, stride, 'BlendWeights')
+    except (TypeError, ValueError, KeyError) as exc:
+        raise ValueError('Mesh 权重通道预检失败: %s' % exc)
     expected = sum(strides.values()) * n
     gap = len(data) - expected
     if gap < 0 or gap >= 128:
@@ -110,6 +139,8 @@ def decode_weights(mesh_obj, verbose=False):
     # 不依赖具体对齐规则，便于迁移到其它英雄/皮肤。
     hashes = list(getattr(mesh_obj, 'm_BoneNameHashes', None) or [])
     nb = len(hashes)
+    if nb == 0:
+        raise ValueError('Mesh 没有 m_BoneNameHashes，无法验证 BlendIndices')
     base = sum(strides[t] * n for t in sorted(strides) if t < s)
     w_off_rel = _field(cw, 'offset') if dw else 0
     i_off_rel = _field(ci, 'offset')
@@ -128,6 +159,8 @@ def decode_weights(mesh_obj, verbose=False):
             if dw:
                 W = np.ndarray((n, dw), dtype='<f4', buffer=data,
                                offset=start + w_off_rel, strides=(stride, 4))
+                if not np.isfinite(W).all() or (W < -1e-6).any():
+                    continue
                 err = float(np.abs(W.sum(1) - 1.0).max())
             else:
                 W = None

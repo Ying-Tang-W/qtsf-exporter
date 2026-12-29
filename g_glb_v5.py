@@ -119,13 +119,14 @@ def resolve_hash(h, index, prefer=None, must=None):
             cands.append(c)
     if not cands:
         return None
+    # must 是硬约束：先过滤，再应用 prefer；不能返回集合外的候选。
+    if must is not None:
+        cands = [c for c in cands if c in must]
+        if not cands:
+            return None
     if prefer is not None:
         for c in cands:
             if c in prefer:
-                return c
-    if must is not None:
-        for c in cands:
-            if c in must:
                 return c
     return cands[0]
 
@@ -535,14 +536,15 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
             w = w / ssum
             hashes = list(geom['bone_hashes'])
             prefer = set(skinned_part['bone_pids'])
-            hk = np.zeros(len(hashes), dtype=np.int64)
+            hk = np.full(len(hashes), -1, dtype=np.int64)
             nbad = 0
             for i, h in enumerate(hashes):
-                k = resolve_hash(h, hindex, prefer=prefer)
+                # 只允许解析到本次实际保留的骨架节点，绝不把未知骨骼伪装成 0 号骨。
+                k = resolve_hash(h, hindex, prefer=prefer, must=key2node)
                 if k is None:
                     nbad += 1
-                    k = 0
-                hk[i] = k
+                else:
+                    hk[i] = k
             if nbad and verbose:
                 print('    ! %s 有 %d 个骨骼 hash 解析不出，权重会缺失' % (p.get('name'), nbad))
             if len(hashes):
@@ -554,6 +556,14 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
             where = np.clip(np.searchsorted(kl, jk), 0, max(0, len(kl) - 1))
             hit = (kl[where] == jk) if len(kl) else np.zeros_like(jk, dtype=bool)
             jglob = kpos[np.where(hit, where, 0)].astype(np.uint16)
+            # 未解析/未保留的影响必须清零并重新归一化，不能把其权重送给 0 号骨。
+            w = np.where(hit, w, 0.0)
+            wsum = w.sum(axis=1, keepdims=True)
+            invalid_vertices = (wsum[:, 0] < 1e-8)
+            if invalid_vertices.any():
+                raise ValueError('%s: %d 个顶点没有任何可解析的蒙皮骨骼，拒绝输出错误绑定'
+                                 % (p.get('name') or 'mesh', int(invalid_vertices.sum())))
+            w /= wsum
             jnt = jglob
             wgt = w.astype(np.float32)
 
@@ -577,8 +587,10 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
                     kk = resolve_hash(h, hindex, prefer=set(p.get('bone_pids') or []))
                     if kk is None or kk in Mkey or kk not in key2tr:
                         continue
-                    Mkey[kk] = Wscene_all[key2tr[kk]] @ np.asarray(
-                        bp[i], dtype=np.float64).reshape(4, 4)
+                    # rest_rig 改变了导出骨架的静止世界姿态；顶点烘焙必须
+                    # 使用同一套世界矩阵，否则节点/IBM 与顶点会处于不同参考姿态。
+                    Wbake = (M4 @ key2world[kk] @ M4) if rest_map else Wscene_all[key2tr[kk]]
+                    Mkey[kk] = Wbake @ np.asarray(bp[i], dtype=np.float64).reshape(4, 4)
             else:
                 # 极少见：没有 hashes 的网格，退回旧口径（按 bone_pids 下标）
                 for i, pid in enumerate(p.get('bone_pids') or []):
@@ -587,8 +599,10 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
                     kk = lo32(pid)
                     if kk in Mkey or kk not in key2tr:
                         continue
-                    Mkey[kk] = Wscene_all[key2tr[kk]] @ np.asarray(
-                        bp[i], dtype=np.float64).reshape(4, 4)
+                    # rest_rig 改变了导出骨架的静止世界姿态；顶点烘焙必须
+                    # 使用同一套世界矩阵，否则节点/IBM 与顶点会处于不同参考姿态。
+                    Wbake = (M4 @ key2world[kk] @ M4) if rest_map else Wscene_all[key2tr[kk]]
+                    Mkey[kk] = Wbake @ np.asarray(bp[i], dtype=np.float64).reshape(4, 4)
             # 刚性挂件兜底：bindpose 极少（眼睛 / 伞 / 单个挂坠）时，整件按一份矩阵烘，
             # 不参与逐骨蒙皮。
             #
@@ -662,13 +676,18 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
                     M = rbp
                 elif rkey is not None and rkey in key2tr:
                     anchor = rkey
-                    M = Wscene_all[key2tr[rkey]] @ rbp
+                    Wbake = (M4 @ key2world[rkey] @ M4) if rest_map else Wscene_all[key2tr[rkey]]
+                    M = Wbake @ rbp
                 elif rkey is not None and rkey in key2node:
                     anchor = rkey
                     M = rbp                    # 已是世界矩阵
                 else:
                     anchor = lo32((p.get('bone_pids') or [0])[0])
-                    Wa = Wscene_all[key2tr[anchor]] if anchor in key2tr else np.eye(4)
+                    if anchor in key2tr:
+                        Wa = ((M4 @ key2world[anchor] @ M4) if rest_map
+                              else Wscene_all[key2tr[anchor]])
+                    else:
+                        Wa = np.eye(4)
                     M = Wa @ rbp
                 out_v = np.einsum('ij,nj->ni', M, vh)[:, :3]
                 if _need_axis_swap:
@@ -709,9 +728,10 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
                     out_v += wv * (np.einsum('nij,nj->ni', Mk, vh)[:, :3])
                     if out_n is not None:
                         out_n += wv * (np.einsum('nij,nj->ni', Mk[:, :3, :3], na))
-                nrm = np.linalg.norm(out_n, axis=1, keepdims=True)
-                nrm[nrm < 1e-9] = 1.0
-                out_n = out_n / nrm
+                if out_n is not None:
+                    nrm = np.linalg.norm(out_n, axis=1, keepdims=True)
+                    nrm[nrm < 1e-9] = 1.0
+                    out_n = out_n / nrm
                 if _need_axis_swap:
                     ov = np.stack([out_v[:, 0], out_v[:, 2], -out_v[:, 1]], 1)
                     on = (np.stack([out_n[:, 0], out_n[:, 2], -out_n[:, 1]], 1)
@@ -840,6 +860,31 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
     return gltf
 
 
+def _sanitize_animation_samples(times, values):
+    """Return finite, time-sorted samples with strictly increasing timestamps.
+
+    glTF sampler inputs must be finite and strictly increasing. Invalid source
+    keys are dropped; for duplicate timestamps, the last source key wins.
+    """
+    times = np.asarray(times, dtype=np.float64).reshape(-1)
+    values = np.asarray(values, dtype=np.float64)
+    if values.ndim == 1:
+        values = values.reshape(-1, 1)
+    if values.ndim != 2 or len(times) != len(values) or not len(times):
+        return None, None
+    good = np.isfinite(times) & (times > -1e30) & np.isfinite(values).all(axis=1)
+    times, values = times[good], values[good]
+    if not len(times):
+        return None, None
+    order = np.argsort(times, kind='stable')
+    times, values = times[order], values[order]
+    keep = np.r_[times[1:] != times[:-1], True]
+    times, values = times[keep], values[keep]
+    if len(times) > 1 and not np.all(np.diff(times) > 0):
+        return None, None
+    return times, values
+
+
 def build_animations_v5(scene, hindex, key2node, key2tr, nodes, clips, B, verbose=True):
     """曲线 = 绝对局部 TRS（t=0 == 场景 TRS），直接写到同名骨节点上。"""
     stat = collections.Counter()
@@ -864,13 +909,14 @@ def build_animations_v5(scene, hindex, key2node, key2tr, nodes, clips, B, verbos
             if (ni, trk['attr']) in used:
                 continue
             used.add((ni, trk['attr']))
-            times = np.asarray(trk['times'], dtype=np.float64)
-            vals = np.asarray(trk['values'], dtype=np.float64)
-            good = times > -1e30
-            times, vals = times[good], vals[good]
-            if len(times) < 1:
+            times, vals = _sanitize_animation_samples(trk['times'], trk['values'])
+            if times is None:
+                stat['track_invalid_samples'] += 1
                 continue
-            path = {1: 'translation', 2: 'rotation', 3: 'scale'}[trk['attr']]
+            path = {1: 'translation', 2: 'rotation', 3: 'scale'}.get(trk['attr'])
+            if path is None:
+                stat['track_invalid_attr'] += 1
+                continue
             if path == 'translation':
                 if ni not in has_parent:
                     stat['root_trans_dropped'] += 1
