@@ -851,6 +851,31 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
     return gltf
 
 
+def _sanitize_animation_samples(times, values):
+    """Return finite, time-sorted samples with strictly increasing timestamps.
+
+    glTF sampler inputs must be finite and strictly increasing. Invalid source
+    keys are dropped; for duplicate timestamps, the last source key wins.
+    """
+    times = np.asarray(times, dtype=np.float64).reshape(-1)
+    values = np.asarray(values, dtype=np.float64)
+    if values.ndim == 1:
+        values = values.reshape(-1, 1)
+    if values.ndim != 2 or len(times) != len(values) or not len(times):
+        return None, None
+    good = np.isfinite(times) & (times > -1e30) & np.isfinite(values).all(axis=1)
+    times, values = times[good], values[good]
+    if not len(times):
+        return None, None
+    order = np.argsort(times, kind='stable')
+    times, values = times[order], values[order]
+    keep = np.r_[times[1:] != times[:-1], True]
+    times, values = times[keep], values[keep]
+    if len(times) > 1 and not np.all(np.diff(times) > 0):
+        return None, None
+    return times, values
+
+
 def build_animations_v5(scene, hindex, key2node, key2tr, nodes, clips, B, verbose=True):
     """曲线 = 绝对局部 TRS（t=0 == 场景 TRS），直接写到同名骨节点上。"""
     stat = collections.Counter()
@@ -875,13 +900,14 @@ def build_animations_v5(scene, hindex, key2node, key2tr, nodes, clips, B, verbos
             if (ni, trk['attr']) in used:
                 continue
             used.add((ni, trk['attr']))
-            times = np.asarray(trk['times'], dtype=np.float64)
-            vals = np.asarray(trk['values'], dtype=np.float64)
-            good = times > -1e30
-            times, vals = times[good], vals[good]
-            if len(times) < 1:
+            times, vals = _sanitize_animation_samples(trk['times'], trk['values'])
+            if times is None:
+                stat['track_invalid_samples'] += 1
                 continue
-            path = {1: 'translation', 2: 'rotation', 3: 'scale'}[trk['attr']]
+            path = {1: 'translation', 2: 'rotation', 3: 'scale'}.get(trk['attr'])
+            if path is None:
+                stat['track_invalid_attr'] += 1
+                continue
             if path == 'translation':
                 if ni not in has_parent:
                     stat['root_trans_dropped'] += 1
