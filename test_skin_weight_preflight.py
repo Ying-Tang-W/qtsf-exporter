@@ -1,5 +1,4 @@
 """Focused tests for Unity Mesh skin-channel preflight."""
-import struct
 import unittest
 from types import SimpleNamespace
 
@@ -44,9 +43,9 @@ class SkinWeightPreflightTests(unittest.TestCase):
         np.testing.assert_allclose(geom['weights'].sum(axis=1), 1.0)
         self.assertEqual(geom['joints'].shape, (2, 4))
 
-    def test_rejects_index_channel_past_stride(self):
+    def test_rejects_negative_index_offset(self):
         with self.assertRaisesRegex(ValueError, '预检失败'):
-            decode_weights(make_mesh(index_offset=24))
+            decode_weights(make_mesh(index_offset=-4))
 
     def test_rejects_missing_bone_hash_table(self):
         with self.assertRaisesRegex(ValueError, 'm_BoneNameHashes'):
