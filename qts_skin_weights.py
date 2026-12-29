@@ -89,6 +89,9 @@ def decode_weights(mesh_obj, verbose=False):
     # dw==0 是 Unity 的纯刚性优化：只有骨索引、没有权重通道（权重恒 1）
     if dw not in (0, di):
         return None
+    # 无权重流表示纯刚性顶点；只有单个索引才有明确语义。
+    if dw == 0 and di != 1:
+        raise ValueError('纯刚性权重布局必须 di=1，实际 di=%d' % di)
     if dw and _field(cw, 'stream') != _field(ci, 'stream'):
         return None
     if _field(ci, 'format') != 10:
@@ -110,6 +113,8 @@ def decode_weights(mesh_obj, verbose=False):
     # 不依赖具体对齐规则，便于迁移到其它英雄/皮肤。
     hashes = list(getattr(mesh_obj, 'm_BoneNameHashes', None) or [])
     nb = len(hashes)
+    if nb == 0:
+        raise ValueError('Mesh 没有 m_BoneNameHashes，无法验证 BlendIndices')
     base = sum(strides[t] * n for t in sorted(strides) if t < s)
     w_off_rel = _field(cw, 'offset') if dw else 0
     i_off_rel = _field(ci, 'offset')
@@ -128,6 +133,8 @@ def decode_weights(mesh_obj, verbose=False):
             if dw:
                 W = np.ndarray((n, dw), dtype='<f4', buffer=data,
                                offset=start + w_off_rel, strides=(stride, 4))
+                if not np.isfinite(W).all() or (W < -1e-6).any():
+                    continue
                 err = float(np.abs(W.sum(1) - 1.0).max())
             else:
                 W = None
