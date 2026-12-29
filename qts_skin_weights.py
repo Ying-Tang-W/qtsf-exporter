@@ -64,6 +64,19 @@ def stream_strides(channels):
     return st
 
 
+def _validate_channel_span(ch, stride, label):
+    """确保单个通道完整落在其 vertex stream 的 stride 内。"""
+    dim = int(_field(ch, 'dimension', 0))
+    offset = int(_field(ch, 'offset', -1))
+    if dim <= 0 or offset < 0:
+        raise ValueError('%s 通道维度/偏移非法: dimension=%d offset=%d'
+                         % (label, dim, offset))
+    size = _channel_size(ch)
+    if size <= 0 or offset + size > stride:
+        raise ValueError('%s 通道越过 stream stride: offset=%d size=%d stride=%d'
+                         % (label, offset, size, stride))
+
+
 def decode_weights(mesh_obj, verbose=False):
     """解出真实 BlendWeights / BlendIndices。
 
@@ -99,9 +112,22 @@ def decode_weights(mesh_obj, verbose=False):
     if dw and _field(cw, 'format') != 0:
         return None
 
-    strides = stream_strides(channels)
-    s = _field(ci, 'stream')
-    stride = strides[s]
+    # 先做结构预检，再创建 numpy 视图；避免异常偏移把相邻 stream
+    # 的字节误读成合法权重/索引。
+    try:
+        s = int(_field(ci, 'stream', -1))
+        ws = int(_field(cw, 'stream', -1)) if dw else s
+        if s < 0 or (dw and ws != s):
+            raise ValueError('BlendWeights/BlendIndices stream 编号不一致或非法')
+        strides = stream_strides(channels)
+        if s not in strides:
+            raise ValueError('BlendIndices 指向不存在的 stream %d' % s)
+        stride = strides[s]
+        _validate_channel_span(ci, stride, 'BlendIndices')
+        if dw:
+            _validate_channel_span(cw, stride, 'BlendWeights')
+    except (TypeError, ValueError, KeyError) as exc:
+        raise ValueError('Mesh 权重通道预检失败: %s' % exc)
     expected = sum(strides.values()) * n
     gap = len(data) - expected
     if gap < 0 or gap >= 128:
