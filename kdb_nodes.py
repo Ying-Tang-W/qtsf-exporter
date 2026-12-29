@@ -170,9 +170,12 @@ class NodeTable:
             stream = val[4:]
             if pg.method == 0:
                 chunk = stream[:pg.ulen]
+                if len(chunk) != pg.ulen:
+                    self.stat['page_raw_length_mismatch'] += 1
+                    return None
             else:
                 chunk = _decompress(pg.method, stream, declared or pg.ulen)
-                if chunk is None:
+                if chunk is None or len(chunk) != pg.ulen:
                     self.stat['page_decompress_fail'] += 1
                     return None
             out += chunk
@@ -386,9 +389,10 @@ def build_node_table(pkg_dir, verbose=False):
         if node.pages and acc < fn.size:
             node.asm_short = True
             t.stat['asm_short'] += 1
-            if unmatched:
-                node.asm_bad = True
-                t.stat['asm_bad'] += 1
+        # 重复页组没有候选符合期望长度，本身就是拼装歧义；不能因总长度碰巧足够而放行。
+        if unmatched:
+            node.asm_bad = True
+            t.stat['asm_bad'] += 1
         t.nodes[h] = node
         t.order.append(h)
 
