@@ -587,8 +587,10 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
                     kk = resolve_hash(h, hindex, prefer=set(p.get('bone_pids') or []))
                     if kk is None or kk in Mkey or kk not in key2tr:
                         continue
-                    Mkey[kk] = Wscene_all[key2tr[kk]] @ np.asarray(
-                        bp[i], dtype=np.float64).reshape(4, 4)
+                    # rest_rig 改变了导出骨架的静止世界姿态；顶点烘焙必须
+                    # 使用同一套世界矩阵，否则节点/IBM 与顶点会处于不同参考姿态。
+                    Wbake = (M4 @ key2world[kk] @ M4) if rest_map else Wscene_all[key2tr[kk]]
+                    Mkey[kk] = Wbake @ np.asarray(bp[i], dtype=np.float64).reshape(4, 4)
             else:
                 # 极少见：没有 hashes 的网格，退回旧口径（按 bone_pids 下标）
                 for i, pid in enumerate(p.get('bone_pids') or []):
@@ -597,8 +599,10 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
                     kk = lo32(pid)
                     if kk in Mkey or kk not in key2tr:
                         continue
-                    Mkey[kk] = Wscene_all[key2tr[kk]] @ np.asarray(
-                        bp[i], dtype=np.float64).reshape(4, 4)
+                    # rest_rig 改变了导出骨架的静止世界姿态；顶点烘焙必须
+                    # 使用同一套世界矩阵，否则节点/IBM 与顶点会处于不同参考姿态。
+                    Wbake = (M4 @ key2world[kk] @ M4) if rest_map else Wscene_all[key2tr[kk]]
+                    Mkey[kk] = Wbake @ np.asarray(bp[i], dtype=np.float64).reshape(4, 4)
             # 刚性挂件兜底：bindpose 极少（眼睛 / 伞 / 单个挂坠）时，整件按一份矩阵烘，
             # 不参与逐骨蒙皮。
             #
@@ -672,13 +676,18 @@ def export_glb_v5(scene, skinned, static, out_path, anim_clips=None,
                     M = rbp
                 elif rkey is not None and rkey in key2tr:
                     anchor = rkey
-                    M = Wscene_all[key2tr[rkey]] @ rbp
+                    Wbake = (M4 @ key2world[rkey] @ M4) if rest_map else Wscene_all[key2tr[rkey]]
+                    M = Wbake @ rbp
                 elif rkey is not None and rkey in key2node:
                     anchor = rkey
                     M = rbp                    # 已是世界矩阵
                 else:
                     anchor = lo32((p.get('bone_pids') or [0])[0])
-                    Wa = Wscene_all[key2tr[anchor]] if anchor in key2tr else np.eye(4)
+                    if anchor in key2tr:
+                        Wa = ((M4 @ key2world[anchor] @ M4) if rest_map
+                              else Wscene_all[key2tr[anchor]])
+                    else:
+                        Wa = np.eye(4)
                     M = Wa @ rbp
                 out_v = np.einsum('ij,nj->ni', M, vh)[:, :3]
                 if _need_axis_swap:
