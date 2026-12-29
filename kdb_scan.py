@@ -145,7 +145,7 @@ def open_volume(path):
 
 
 class WalkResult:
-    __slots__ = ('records', 'bad_records', 'pages', 'bad_pages', 'dup_records')
+    __slots__ = ('records', 'bad_records', 'pages', 'bad_pages', 'dup_records', 'emitted')
 
     def __init__(self):
         self.records = 0        # 成功给出视图的叶子记录数
@@ -153,6 +153,7 @@ class WalkResult:
         self.pages = 0          # 走到的合法页
         self.bad_pages = 0      # 越界或自校验失败的页
         self.dup_records = 0    # 被双根/兄弟链重复引用的记录（按偏移去重掉的）
+        self.emitted = 0        # walk_volume 实际 yield 的记录数
 
     def __repr__(self):
         return ('WalkResult(records=%d bad_records=%d pages=%d bad_pages=%d dup=%d)'
@@ -221,7 +222,7 @@ def walk_volume(vol, limit=None):
             for i in range(count, 0, -1):
                 stack.append(le32(b, off + SLOT_REFS + (i - 1) * 4))
     # 计数留在函数属性上：生成器没法 return 多个值，调用方要统计就再走一遍或读 st
-    st.emitted = emitted if hasattr(st, 'emitted') else emitted
+    st.emitted = emitted
 
 
 def walk_collect(vol, limit=None):
