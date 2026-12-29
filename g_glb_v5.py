@@ -119,10 +119,7 @@ def resolve_hash(h, index, prefer=None, must=None):
             cands.append(c)
     if not cands:
         return None
-    if prefer is not None:
-        for c in cands:
-            if c in prefer:
-                return c
+    # must 是硬约束：先过滤，再应用 prefer；不能返回集合外的候选。
     if must is not None:
         cands = [c for c in cands if c in must]
         if not cands:
